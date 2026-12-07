@@ -333,7 +333,7 @@ enum Snapshot {
             case "offload": content = AnyView(OffloadView(m: app.offload))
             case "exports": content = AnyView(ExportsView(queue: app.exports))
             case "performance": content = AnyView(PerformanceView())
-            case "explorer": content = AnyView(ContentView())
+            case "explorer": content = AnyView(ContentView(model: app))
             default: content = AnyView(ConvertView(app: app))
             }
             let view = AnyView(content.frame(width: size.width, height: size.height).background(Socle.bg).environment(\.colorScheme, .dark))

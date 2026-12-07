@@ -95,7 +95,7 @@ struct InspectorPanel: View {
                         VStack(alignment: .leading, spacing: 8) {
                             HStack(spacing: 4) {
                                 ForEach(ExportPreset.allCases, id: \.self) { p in
-                                    Text(p.label).font(.system(size: 11)).lineLimit(1).fixedSize()
+                                    Text(p.label).font(.system(size: 11)).lineLimit(1)
                                         .padding(.horizontal, 7).padding(.vertical, 4)
                                         .background(model.exports.preset == p ? Color(hex: 0x404040) : Socle.control, in: RoundedRectangle(cornerRadius: 4))
                                         .foregroundColor(model.exports.preset == p ? Socle.textStrong : Socle.text)
@@ -143,16 +143,16 @@ struct InspectorPanel: View {
                 }
             }.padding(16)
         }
-        .frame(width: 270).background(Socle.surface)
+        .frame(width: 270).clipped().background(Socle.surface)
         .onAppear { noteText = m.note }
         .onChange(of: clip.path) { noteText = model.metaFor(clip).note; tagText = "" }
     }
 
     private func row(_ k: String, _ v: String) -> some View {
-        HStack(alignment: .firstTextBaseline) {
-            Text(k).font(.system(size: 12)).foregroundColor(Socle.subtle)
-            Spacer(minLength: 8)
-            Text(v).font(.system(size: 12)).foregroundColor(Socle.textStrong).lineLimit(1)
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Text(k).font(.system(size: 12)).foregroundColor(Socle.subtle).fixedSize()
+            Text(v).font(.system(size: 12)).foregroundColor(Socle.textStrong).lineLimit(1).truncationMode(.tail)
+                .frame(maxWidth: .infinity, alignment: .trailing)
         }
     }
 

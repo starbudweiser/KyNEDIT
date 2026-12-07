@@ -1,13 +1,15 @@
 import SwiftUI
+import AppKit
 
 enum Tab: CaseIterable { case explorer, atelier, convert, offload, exports, performance
     var key: String { switch self { case .explorer: "tab.explorer"; case .atelier: "tab.atelier"; case .convert: "tab.convert"; case .offload: "tab.offload"; case .exports: "tab.exports"; case .performance: "tab.performance" } }
 }
 
 struct ContentView: View {
-    @State private var model = AppModel()
+    @Bindable var model: AppModel
+    @State private var sidebarWidth: CGFloat = 220
+    @State private var sidebarDragStart: CGFloat?
     private var tab: Tab { get { model.tab } nonmutating set { model.tab = newValue } }
-    private let updateTimer = Timer.publish(every: 600, on: .main, in: .common).autoconnect()
 
     var body: some View {
         VStack(spacing: 0) {
@@ -28,31 +30,83 @@ struct ContentView: View {
                 if model.root != nil { button(L("action.open")) { model.chooseFolder() } }
             }
             .padding(.leading, 12).padding(.trailing, 18).frame(height: 52).background(Socle.surface)
+            .contentShape(Rectangle())
+            .onTapGesture(count: 2) { TrafficLights.zoomOrMinimize() }
             Divider().overlay(Socle.border)
             if tab == .performance { PerformanceView() }
             else if tab == .atelier { AtelierView(app: model) }
             else if tab == .convert { ConvertView(app: model) }
             else if tab == .offload { OffloadView(m: model.offload) }
             else if tab == .exports { ExportsView(queue: model.exports) }
-            else { HStack(spacing: 0) {
-                Sidebar(model: model).frame(width: 200)
-                Divider().overlay(Socle.border)
-                VStack(spacing: 0) {
-                    HStack(spacing: 0) {
-                        Group {
-                            if model.root == nil { EmptyState(model: model) } else { ClipList(model: model) }
+            else { GeometryReader { geo in
+                // Panneaux latéraux (dossiers, inspecteur) à largeur fixe ; seule la grille/liste du milieu
+                // s'adapte à l'espace réellement restant. Le bug d'origine : l'HStack ci-dessous, livré à
+                // lui-même, peut réclamer plus large que la fenêtre (le contenu de la grille ne se limite pas
+                // toujours spontanément à l'espace proposé) et déborder du bord droit — rognant l'inspecteur
+                // sans ellipse, comme si son texte était simplement coupé par le bord de la fenêtre (ce qu'il
+                // est). On impose donc explicitement la largeur de la grille (reste = fenêtre − panneaux fixes,
+                // jamais négatif) et on force toute la rangée à ne jamais dépasser geo.size, en points : aucun
+                // nombre de pixels fixe, donc valable quel que soit l'écran ou le facteur d'échelle Retina.
+                // Bug d'AppKit distinct, non résolu en profondeur malgré de nombreux essais : quand l'espace à
+                // droite du panneau de dossiers (grille + inspecteur, "reste") descend sous ~1150-1200 pt, le bord
+                // droit du contenu peut être rogné par la fenêtre elle-même (pas par notre mise en page SwiftUI,
+                // qui reste correcte — vérifié : même en bornant explicitement chaque largeur et en forçant un vrai
+                // passage de mise en page AppKit, le rognage persiste). En l'absence d'un correctif propre à la
+                // cause, on empêche d'atteindre cette zone en limitant la largeur du panneau de dossiers à ce que
+                // la fenêtre ACTUELLE peut lui laisser sans y tomber — une marge en points (indépendante de l'écran
+                // et du facteur Retina), pas un nombre de pixels fixe pour une taille de fenêtre donnée.
+                let safeRightSide: CGFloat = 1200
+                let sidebarMax = max(140, min(480, geo.size.width - safeRightSide))
+                let effectiveSidebarWidth = min(sidebarWidth, sidebarMax)
+                let inspectorWidth: CGFloat = model.selected != nil ? 6 + 270 : 0
+                let clipListWidth = max(0, geo.size.width - effectiveSidebarWidth - 6 - inspectorWidth)
+                HStack(spacing: 0) {
+                    // .id : force AppKit à reconstruire entièrement la ScrollView (pas seulement la repositionner) quand
+                    // l'inspecteur/lecteur apparaît ou disparaît — seul moyen fiable trouvé contre le bug de rognage
+                    // (voir commentaire sur Sidebar) ; sans effet de bord car l'état (dossier déployé, etc.) vit dans
+                    // les FolderTreeNode du modèle, pas dans la vue.
+                    Sidebar(model: model).frame(width: effectiveSidebarWidth).clipped().id(model.selected == nil)
+                    // Poignée de redimensionnement : fait varier la largeur du panneau de dossiers par rapport au reste.
+                    Divider().overlay(Socle.border)
+                        .frame(width: 6).contentShape(Rectangle())
+                        .onHover { inside in if inside { NSCursor.resizeLeftRight.push() } else { NSCursor.pop() } }
+                        .gesture(DragGesture(minimumDistance: 1)
+                            .onChanged { g in
+                                if sidebarDragStart == nil { sidebarDragStart = sidebarWidth }
+                                sidebarWidth = min(max(140, (sidebarDragStart ?? sidebarWidth) + g.translation.width), sidebarMax)
+                            }
+                            .onEnded { _ in sidebarDragStart = nil; model.layoutToken += 1 })
+                    VStack(spacing: 0) {
+                        HStack(spacing: 0) {
+                            Group {
+                                if model.root == nil { EmptyState(model: model) } else { ClipList(model: model) }
+                            }.id(model.selected == nil)
+                            .frame(width: clipListWidth).clipped()
+                            // Largeur réelle de la grille (pour que haut/bas en vue grille sautent d'une vraie
+                            // rangée, voir ClipGridLayout.columns) : déjà calculée ci-dessus, juste transmise au modèle.
+                            .onAppear { model.gridWidth = clipListWidth }
+                            .onChange(of: clipListWidth) { _, w in model.gridWidth = w }
+                            if let sel = model.selected {
+                                Divider().overlay(Socle.border)
+                                InspectorPanel(model: model, clip: sel)
+                            }
                         }
-                        if let sel = model.selected {
+                        if model.selected != nil {
                             Divider().overlay(Socle.border)
-                            InspectorPanel(model: model, clip: sel)
+                            PlayerPanel(model: model)
                         }
                     }
-                    if model.selected != nil {
-                        Divider().overlay(Socle.border)
-                        PlayerPanel(model: model)
-                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity).background(Socle.bg)
                 }
-                .frame(maxWidth: .infinity, maxHeight: .infinity).background(Socle.bg)
+                // Filet de sécurité : même si un calcul ci-dessus s'avérait de quelques points trop large, toute la
+                // rangée reste bornée à la taille réellement disponible plutôt que de déborder de la fenêtre.
+                .frame(width: geo.size.width, height: geo.size.height, alignment: .leading)
+                .clipped()
+                // Après un cycle plein écran (ou un redimensionnement de la poignée), on a vu le panneau de dossiers
+                // et l'inspecteur se rogner sur un bord lors d'un redimensionnement SUIVANT, même après le léger
+                // remuement de la fenêtre ci-dessus : seule la reconstruction complète de tout ce sous-arbre (pas
+                // seulement de ses deux panneaux latéraux) s'est montrée fiable pour repartir d'une mise en page saine.
+                .id(model.layoutToken)
             } }
         }
         .background(Socle.bg)
@@ -62,18 +116,40 @@ struct ContentView: View {
         .sheet(isPresented: $model.showRename) { RenameSheet(model: model) }
         .onAppear { // au lancement : fenêtre à taille raisonnable, centrée dans l'écran
             DispatchQueue.main.async {
-                guard let w = NSApp.windows.first(where: { $0.isVisible && $0.canBecomeMain }), let v = (NSScreen.screens.first ?? NSScreen.main)?.visibleFrame else { return }
-                let size = NSSize(width: min(1466, v.width * 0.95), height: min(1030, v.height * 0.95))
-                w.styleMask.insert(.fullSizeContentView); w.titlebarAppearsTransparent = true; w.titleVisibility = .hidden
+                guard let w = NSApp.windows.first(where: { $0.isVisible && $0.canBecomeMain }) else { return }
                 TrafficLights.install(w)
-                w.setFrame(NSRect(x: v.midX - size.width / 2, y: v.midY - size.height / 2, width: size.width, height: size.height), display: true)
+                // On laisse AppKit choisir lui-même la taille de la fenêtre (zoom(nil) = le même calcul natif que
+                // le bouton vert / Fenêtre > Zoom) plutôt qu'une formule maison ("min(1466, 95 % de l'écran)") :
+                // ce calcul est piloté par le contenu réel, donc fiable quels que soient l'écran et son échelle —
+                // vérifié sur deux configurations d'écran différentes, sans jamais reproduire le rognage ci-dessus.
+                w.zoom(nil)
             }
         }
-        .onAppear { Updater.shared.isBusy = { [exports = model.exports] in exports.pendingCount > 0 }; Updater.shared.tick() }
-        .onReceive(updateTimer) { _ in Updater.shared.tick() }
         .onAppear { // ouverture automatique d'un dossier pour les essais (KYNEDIT_OPEN=/chemin)
             if let p = ProcessInfo.processInfo.environment["KYNEDIT_OPEN"] { model.open(URL(fileURLWithPath: p)) }
         }
+        // Filet complémentaire, pour d'autres accrocs ponctuels d'AppKit après un changement de forme du contenu
+        // (indépendant du rognage ci-dessus, qui est maintenant évité en amont par sidebarMax) : on force un vrai
+        // passage de mise en page + affichage sur la vue de contenu, idempotent donc sans risque à chaque
+        // changement, avec un court délai qu'on relance à chaque nouveau changement — un seul passage après que
+        // les changements (y compris un glisser continu) se sont arrêtés.
+        .onChange(of: model.selected) { _, _ in scheduleNudge() }
+        .onChange(of: sidebarWidth) { _, _ in scheduleNudge() }
+    }
+
+    @State private var nudgeWorkItem: DispatchWorkItem?
+
+    private func scheduleNudge() {
+        nudgeWorkItem?.cancel()
+        let item = DispatchWorkItem {
+            guard let w = NSApp.windows.first(where: { $0.isVisible && $0.canBecomeMain }), let v = w.contentView else { return }
+            v.needsLayout = true
+            v.layoutSubtreeIfNeeded()
+            v.needsDisplay = true
+            v.displayIfNeeded()
+        }
+        nudgeWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15, execute: item)
     }
 }
 
@@ -101,21 +177,46 @@ struct EmptyState: View {
 struct Sidebar: View {
     let model: AppModel
     var body: some View {
+        // Bug d'AppKit (pas le nôtre : reproduit même sans ScrollView à deux axes, par exemple en sélectionnant
+        // un clip, ce qui fait apparaître l'inspecteur et le lecteur) : par moments le bord gauche de ce panneau
+        // s'affiche rogné de quelques points, le temps d'un rafraîchissement — intermittent, pas lié de façon stable
+        // à une marge précise (essayé jusqu'à 80 pt sans l'éliminer de façon fiable), donc vraisemblablement un
+        // problème de composition d'image côté AppKit plutôt que notre mise en page. On n'en fait pas plus ici :
+        // se rattraper tout seul semble être le comportement normal (prochain rafraîchissement).
         ScrollView {
-            VStack(alignment: .leading, spacing: 2) {
+            VStack(alignment: .leading, spacing: 0) {
+                SubfoldersToggle(model: model).padding(.bottom, 10)
                 Text(L("sidebar.volumes").uppercased()).font(.system(size: 10.5)).tracking(0.8)
-                    .foregroundColor(Socle.subtle).padding(.bottom, 6)
-                ForEach(model.volumes, id: \.self) { v in
-                    let name = (try? v.resourceValues(forKeys: [.volumeNameKey]).volumeName) ?? v.lastPathComponent
-                    Text(name).font(.system(size: 12)).lineLimit(1)
-                        .foregroundColor(model.root == v ? Socle.textStrong : Socle.text)
-                        .frame(maxWidth: .infinity, alignment: .leading).padding(.vertical, 4).padding(.horizontal, 8)
-                        .background(model.root == v ? Color(hex: 0x303030) : .clear, in: RoundedRectangle(cornerRadius: 4))
-                        .contentShape(Rectangle()).onTapGesture { model.open(v) }
-                }
+                    .foregroundColor(Socle.subtle).padding(.bottom, 4)
+                ForEach(model.volumeNodes, id: \.url) { node in FolderRow(node: node, model: model) }
             }.padding(12)
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
         .background(Socle.surface)
+    }
+}
+
+/// Bouton « Sous-dossiers » du volet latéral : symbole seul par défaut (assez grand pour rester lisible),
+/// avec son intitulé qui n'apparaît qu'au survol pour ne pas alourdir le haut du panneau.
+private struct SubfoldersToggle: View {
+    let model: AppModel
+    @State private var hovering = false
+
+    var body: some View {
+        HStack(spacing: 7) {
+            Image(systemName: model.includeSubfolders ? "folder.fill" : "folder")
+                .font(.system(size: 16))
+                .foregroundColor(model.includeSubfolders ? Socle.accentText : Socle.subtle)
+                .frame(width: 18)
+            if hovering {
+                Text(L("filter.subfolders")).font(.system(size: 11.5)).foregroundColor(Socle.muted).lineLimit(1)
+            }
+        }
+        .padding(.vertical, 3).padding(.horizontal, 2)
+        .contentShape(Rectangle())
+        .onTapGesture { model.includeSubfolders.toggle() }
+        .onHover { hovering = $0 }
+        .help(L("filter.subfolders"))
     }
 }
 
@@ -124,11 +225,15 @@ struct ClipList: View {
     var body: some View {
         VStack(spacing: 0) {
             HStack {
+                // Nom du dossier + statut de scan : priorité de mise en page basse et tronqués sur une ligne,
+                // pour que ce soit eux qui cèdent la place quand la fenêtre est étroite - jamais les filtres
+                // (étoiles/labels) à droite, qui doivent toujours rester entièrement visibles.
                 Text(model.root?.lastPathComponent ?? "").font(.system(size: 12, weight: .semibold)).foregroundColor(Socle.textStrong)
+                    .lineLimit(1).truncationMode(.middle).layoutPriority(-1)
                 Text(model.scanning ? L(model.scanned == 1 ? "scan.progress.one" : "scan.progress", model.scanned) : L(model.clips.count == 1 ? "scan.done.one" : "scan.done", model.clips.count))
-                    .foregroundColor(Socle.muted)
-                Spacer()
-                filters
+                    .foregroundColor(Socle.muted).lineLimit(1).fixedSize().layoutPriority(-1)
+                Spacer(minLength: 8)
+                filters.layoutPriority(1)
                 HStack(spacing: 2) {
                     ForEach([true, false], id: \.self) { g in
                         Text(L(g ? "view.grid" : "view.list")).font(.system(size: 12))
@@ -137,7 +242,7 @@ struct ClipList: View {
                             .foregroundColor(model.gridMode == g ? Socle.textStrong : Socle.text)
                             .onTapGesture { model.gridMode = g }
                     }
-                }
+                }.layoutPriority(1)
             }.padding(.horizontal, 16).padding(.vertical, 8)
             Divider().overlay(Color(hex: 0x2E2E2E))
             if model.gridMode {
@@ -164,7 +269,9 @@ struct ClipList: View {
                     }
                     .font(.system(size: 12)).listRowInsets(EdgeInsets(top: 3, leading: 4, bottom: 3, trailing: 7))
                     .listRowSeparator(.hidden).listRowBackground(model.selection.contains(c.path) ? Socle.control : Color.clear)
-                    .contentShape(Rectangle()).onTapGesture { model.click(c) }.clipMenu(c, model)
+                    .contentShape(Rectangle())
+                    .gesture(TapGesture(count: 2).onEnded { model.openFullScreen(c) }.exclusively(before: TapGesture(count: 1).onEnded { model.click(c) }))
+                    .clipMenu(c, model)
                 }
                 .listStyle(.plain).scrollContentBackground(.hidden)
             }
@@ -241,5 +348,15 @@ struct RenameSheet: View {
         let h = btns[0].frame.height
         let y = bar.isFlipped ? rowHeight / 2 - h / 2 : bar.frame.height - rowHeight / 2 - h / 2
         for (i, b) in btns.enumerated() { b.setFrameOrigin(NSPoint(x: 20 + CGFloat(i) * max(step, 20), y: y)) }
+    }
+    /// Double-clic sur la rangée du haut : même geste que sur une vraie barre de titre, qui lit la préférence
+    /// système (Réglages Système > Bureau et Dock > « Double-cliquer sur la barre de titre d'une fenêtre pour »).
+    static func zoomOrMinimize() {
+        guard let w = NSApp.keyWindow ?? NSApp.mainWindow ?? NSApp.windows.first(where: { $0.isVisible && $0.canBecomeMain }) else { return }
+        switch UserDefaults.standard.string(forKey: "AppleActionOnDoubleClick") ?? "Maximize" {
+        case "Minimize": w.performMiniaturize(nil)
+        case "None": break
+        default: w.zoom(nil)
+        }
     }
 }

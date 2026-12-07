@@ -245,10 +245,10 @@ actor Catalog {
     }
 
     /// Fichiers sous un dossier (récursif), filtrés par recherche plein texte (préfixes) si `query` n'est pas vide.
-    func list(root: String, query: String, ratingMin: Int = 0, color: Int = 0, minHeight: Int = 0, fps: Double = 0, limit: Int = 50_000) -> [Clip] {
+    func list(root: String, query: String, ratingMin: Int = 0, color: Int = 0, minHeight: Int = 0, fps: Double = 0, recursive: Bool = true, limit: Int = 50_000) -> [Clip] {
         enum Bind { case text(String), int(Int) }
-        var conds = ["(f.folder=? OR f.folder LIKE ? ESCAPE '\\')"]
-        var binds: [Bind] = [.text(root), .text(Catalog.likePattern(root))]
+        var conds = [recursive ? "(f.folder=? OR f.folder LIKE ? ESCAPE '\\')" : "f.folder=?"]
+        var binds: [Bind] = recursive ? [.text(root), .text(Catalog.likePattern(root))] : [.text(root)]
         let q = query.trimmingCharacters(in: .whitespaces)
         let terms = q.split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map { "\"\($0)\"*" }
         if !terms.isEmpty {
@@ -299,5 +299,21 @@ actor Catalog {
             sqlite3_bind_text(st, 1, new, -1, transient); sqlite3_bind_text(st, 2, old, -1, transient)
             sqlite3_step(st); sqlite3_finalize(st)
         }
+    }
+
+    /// Oublie des fichiers mis à la corbeille : retire leur entrée `files` et toutes leurs métadonnées
+    /// (notes, mots-clés, marqueurs, sous-clips, en-têtes). Un prochain parcours du dossier les aurait de
+    /// toute façon retirés, mais ceci le fait sans attendre, pour ne pas laisser d'entrées orphelines.
+    func forget(paths: [String]) {
+        guard !paths.isEmpty else { return }
+        sqlite3_exec(db, "BEGIN", nil, nil, nil)
+        for t in ["files", "meta", "tags", "markers", "subclips", "probe"] {
+            var st: OpaquePointer?
+            sqlite3_prepare_v2(db, "DELETE FROM \(t) WHERE path=?", -1, &st, nil)
+            for p in paths { sqlite3_reset(st); sqlite3_bind_text(st, 1, p, -1, transient); sqlite3_step(st) }
+            sqlite3_finalize(st)
+        }
+        sqlite3_exec(db, "COMMIT", nil, nil, nil)
+        sqlite3_exec(db, "INSERT INTO files_fts(files_fts) VALUES('rebuild')", nil, nil, nil)
     }
 }

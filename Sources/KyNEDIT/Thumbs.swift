@@ -28,6 +28,9 @@ final class ThumbService: @unchecked Sendable {
     private let limiter = AsyncLimiter(Scheduler.thumbSlots)
     private let dir: URL
     static let maxSide = 480
+    /// Plafond du cache disque des vignettes : au-delà, les plus anciennes (par date de dernière lecture, voir
+    /// `load`) sont supprimées au prochain lancement plutôt que de laisser ce dossier grossir indéfiniment.
+    static let maxCacheBytes: Int64 = 2_000_000_000
 
     final class InfoBox { let info: MediaInfo?; init(_ i: MediaInfo?) { info = i } }
 
@@ -37,6 +40,32 @@ final class ThumbService: @unchecked Sendable {
         dir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("kYNEDIT/thumbs", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        // Purge en tâche de fond, seulement au lancement : jamais sur le chemin critique de l'ouverture d'un
+        // dossier, et pas besoin de suivre une taille courante pendant la session.
+        let dir = dir
+        Task.detached(priority: .utility) { Self.trimDiskCache(dir) }
+    }
+
+    /// Évince les vignettes les moins récemment lues (LRU par date de modification du fichier) jusqu'à repasser
+    /// sous `maxCacheBytes`. La date de modification sert de date de dernier usage : `load` la remet à jour à
+    /// chaque lecture réussie depuis le disque (une écriture initiale la pose déjà à « maintenant »).
+    private static func trimDiskCache(_ dir: URL) {
+        let fm = FileManager.default
+        guard let urls = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.fileSizeKey, .contentModificationDateKey]) else { return }
+        var entries: [(url: URL, size: Int64, date: Date)] = []
+        var total: Int64 = 0
+        for u in urls {
+            guard let v = try? u.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey]),
+                  let size = v.fileSize, let date = v.contentModificationDate else { continue }
+            entries.append((u, Int64(size), date))
+            total += Int64(size)
+        }
+        guard total > maxCacheBytes else { return }
+        for e in entries.sorted(by: { $0.date < $1.date }) {
+            guard total > maxCacheBytes else { break }
+            try? fm.removeItem(at: e.url)
+            total -= e.size
+        }
     }
 
     private func key(_ c: Clip) -> String {
@@ -79,7 +108,13 @@ final class ThumbService: @unchecked Sendable {
         // 2. vignette : mémoire, disque, génération
         if let d = memory.object(forKey: k as NSString) { return Loaded(jpeg: d as Data, info: info) }
         let file = dir.appendingPathComponent(k + ".jpg")
-        if let d = try? Data(contentsOf: file) { memory.setObject(d as NSData, forKey: k as NSString, cost: d.count); return Loaded(jpeg: d, info: info) }
+        if let d = try? Data(contentsOf: file) {
+            memory.setObject(d as NSData, forKey: k as NSString, cost: d.count)
+            // Marque cette vignette comme réutilisée (voir trimDiskCache) : sans ça, sa date resterait celle de
+            // sa création et elle serait évincée en priorité même si on la consulte encore régulièrement.
+            try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: file.path)
+            return Loaded(jpeg: d, info: info)
+        }
         guard clip.kind != .audio else { return Loaded(jpeg: nil, info: info) }
         await limiter.acquire()
         defer { Task { await limiter.release() } }

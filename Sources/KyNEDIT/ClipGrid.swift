@@ -21,13 +21,29 @@ func formatInfo(_ i: MediaInfo) -> String {
     return parts.joined(separator: " · ")
 }
 
+/// Paramètres de la grille adaptative, partagés avec AppModel.gridColumns (même formule que l'algorithme
+/// `.adaptive` de LazyVGrid) pour que haut/bas en vue grille saute exactement d'une rangée réelle.
+enum ClipGridLayout {
+    static let minWidth: CGFloat = 170
+    static let maxWidth: CGFloat = 260
+    static let spacing: CGFloat = 12
+    static let padding: CGFloat = 16
+    static func columns(for width: CGFloat) -> Int {
+        let available = width - 2 * padding
+        guard available > 0 else { return 1 }
+        return max(1, Int((available + spacing) / (minWidth + spacing)))
+    }
+}
+
 struct ClipGrid: View {
     let model: AppModel
     var body: some View {
         ScrollView {
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 170, maximum: 260), spacing: 12)], spacing: 12) {
-                ForEach(model.clips) { c in ClipCard(clip: c, service: model.thumbs, selected: model.selection.contains(c.path), meta: model.meta[c.path]).onTapGesture { model.click(c) }.clipMenu(c, model) }
-            }.padding(16)
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: ClipGridLayout.minWidth, maximum: ClipGridLayout.maxWidth), spacing: ClipGridLayout.spacing)], spacing: ClipGridLayout.spacing) {
+                ForEach(model.clips) { c in ClipCard(clip: c, service: model.thumbs, selected: model.selection.contains(c.path), meta: model.meta[c.path])
+                    .gesture(TapGesture(count: 2).onEnded { model.openFullScreen(c) }.exclusively(before: TapGesture(count: 1).onEnded { model.click(c) }))
+                    .clipMenu(c, model) }
+            }.padding(ClipGridLayout.padding)
         }
     }
 }
@@ -56,8 +72,13 @@ struct ClipCard: View {
                             Text(clip.ext.uppercased()).font(.system(size: 13, weight: .semibold)).foregroundColor(Socle.subtle)
                         }
                     }.clipped()
-                    .overlay(alignment: .bottomLeading) {
-                        if scrub.image != nil { GeometryReader { g in Rectangle().fill(Socle.action).frame(width: g.size.width * scrub.fraction, height: 3).frame(maxHeight: .infinity, alignment: .bottom) } }
+                    // Ligne rouge de survol façon DaVinci : indique où dans le clip la vignette affichée a été prise.
+                    .overlay {
+                        if scrub.image != nil {
+                            GeometryReader { g in
+                                Rectangle().fill(Color.red).frame(width: 2).position(x: g.size.width * scrub.fraction, y: g.size.height / 2)
+                            }
+                        }
                     }
                     .onContinuousHover { phase in
                         switch phase {

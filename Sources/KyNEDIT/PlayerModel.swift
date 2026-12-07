@@ -2,6 +2,38 @@ import SwiftUI
 import AVFoundation
 import CoreImage
 
+/// Niveau de zoom de la visionneuse (barre d'outils façon Kyno) : partagé entre le lecteur de l'explorateur
+/// et le plein écran, pour que l'un retrouve le zoom choisi dans l'autre.
+enum ZoomLevel: Equatable {
+    case fit
+    case percent(Int)
+}
+
+/// Damier d'alerte façon moniteur de diffusion : simple LUT 3D qui laisse l'image intacte sauf les pixels presque
+/// blancs (hautes lumières écrêtées), marqués en rouge plein — pour les repérer sans avoir à les chercher à l'œil.
+enum ZebraFilter {
+    static let dimension = 17
+    static let data: Data = {
+        let n = dimension
+        var d = [Float](repeating: 0, count: n * n * n * 4)
+        var i = 0
+        for b in 0..<n {
+            for g in 0..<n {
+                for r in 0..<n {
+                    let rf = Float(r) / Float(n - 1), gf = Float(g) / Float(n - 1), bf = Float(b) / Float(n - 1)
+                    if max(rf, max(gf, bf)) > 0.9 {
+                        d[i] = 1; d[i + 1] = 0; d[i + 2] = 0; d[i + 3] = 1
+                    } else {
+                        d[i] = rf; d[i + 1] = gf; d[i + 2] = bf; d[i + 3] = 1
+                    }
+                    i += 4
+                }
+            }
+        }
+        return d.withUnsafeBufferPointer { Data(buffer: $0) }
+    }()
+}
+
 @MainActor @Observable
 final class PlayerModel {
     let player = AVPlayer()
@@ -17,9 +49,24 @@ final class PlayerModel {
     var subclips: [Subclip] = []
     var lutName: String?
     private(set) var lutURL: URL?
+    /// Le LUT choisi reste mémorisé même désactivé : le bouton bascule l'un sans oublier l'autre (comportement Kyno).
+    private(set) var lutEnabled = false
     /// Clip Blackmagic RAW : images décodées une à une par le SDK (AVPlayer ne lit pas ce format).
     var usesBRAW = false
     var brawImage: CGImage?
+    var zoom: ZoomLevel = .fit
+    /// Pourcentage réellement affiché par le zoom « Ajuster », façon Kyno (« Fit 40% ») : recalculé par ClipSurface,
+    /// qui seule connaît à la fois la taille native (pixels) et la taille disponible à l'écran (points).
+    var fitPercent: Int?
+    /// Rotation et miroir (façon Kyno) : correction d'affichage propre au clip en cours, oubliée à l'ouverture du suivant.
+    var rotation = 0
+    var flipH = false
+    var flipV = false
+    /// Filtres de confort (façon Kyno) : préférences de visionnage qui restent actives en changeant de clip, à la différence de la rotation.
+    var zebraEnabled = false { didSet { updateComposition() } }
+    var widescreenEnabled = false
+    /// Incrémenté à chaque ouverture de clip ou raccourci traité : la visionneuse plein écran s'en sert pour reposter ses commandes visibles.
+    var activityTick = 0
     private var braw: RawDecoder?
     private var brawTask: Task<Void, Never>?
     private var playLoop: Task<Void, Never>?
@@ -28,6 +75,9 @@ final class PlayerModel {
     private var seekBusy = false
     private var pendingSeek: Double?
     private let catalog: Catalog
+    private var lutCube: (size: Int, data: Data)?
+    /// CIContext est thread-safe : partagé pour appliquer la LUT aux images BRAW décodées hors du fil principal.
+    private static let ciContext = CIContext()
 
     init(catalog: Catalog) {
         self.catalog = catalog
@@ -43,7 +93,8 @@ final class PlayerModel {
 
     func open(_ clip: Clip, info: MediaInfo?) async {
         player.pause()
-        self.clip = clip; time = 0; rate = 0; markIn = nil; markOut = nil
+        self.clip = clip; time = 0; rate = 0; markIn = nil; markOut = nil; activityTick += 1; zoom = .fit
+        rotation = 0; flipH = false; flipV = false
         fps = (info?.fps ?? 0) > 0 ? info!.fps : 25
         duration = info?.duration ?? 0
         brawTask?.cancel(); playLoop?.cancel(); braw = nil; brawImage = nil; usesBRAW = false
@@ -58,7 +109,7 @@ final class PlayerModel {
         let asset = AVURLAsset(url: URL(fileURLWithPath: clip.path))
         playable = (try? await asset.load(.isPlayable)) ?? false
         player.replaceCurrentItem(with: playable ? AVPlayerItem(asset: asset) : nil)
-        if lutURL != nil { applyLUT(lutURL) }
+        updateComposition()
         markers = await catalog.markers(path: clip.path)
         subclips = await catalog.subclips(path: clip.path)
     }
@@ -82,17 +133,35 @@ final class PlayerModel {
             }
         }
     }
-    /// L : avance (1 → 2 → 4 ×) ; J : recule (−1 → −2 → −4 ×) ; K : pause.
+    /// L : avance d'une image ; J : recule d'une image ; K/Espace : lecture/pause.
     func faster() { play(rate >= 1 ? min(rate * 2, 8) : 1) }
     func reverse() { play(rate <= -1 ? max(rate * 2, -8) : -1) }
     func step(_ frames: Int) { pause(); seek(time + Double(frames) / fps) }
     private func brawIndex(_ t: Double) -> Int { max(0, min((braw?.frameCount ?? 1) - 1, Int((t * fps).rounded(.down)))) }
 
-    /// Décode (hors du fil principal) l'image BRAW à l'instant `t` et l'affiche.
+    /// Décode (hors du fil principal) l'image BRAW à l'instant `t`, lui applique la LUT active s'il y en a une, et l'affiche.
     private func decodeBRAW(at t: Double) async {
         guard let handle = braw else { return }
-        let index = brawIndex(t)
-        let image: CGImage? = await withCheckedContinuation { c in DispatchQueue.global(qos: .userInitiated).async { c.resume(returning: handle.cgImage(index, scale: 2)) } }
+        let index = brawIndex(t), cube = lutEnabled ? lutCube : nil, zebra = zebraEnabled
+        let image: CGImage? = await withCheckedContinuation { c in
+            DispatchQueue.global(qos: .userInitiated).async {
+                guard let raw = handle.cgImage(index, scale: 2) else { c.resume(returning: nil); return }
+                guard cube != nil || zebra else { c.resume(returning: raw); return }
+                let base = CIImage(cgImage: raw)
+                var graded = base
+                if let cube {
+                    let space = CGColorSpace(name: CGColorSpace.sRGB)!
+                    graded = graded.applyingFilter("CIColorCubeWithColorSpace", parameters: [
+                        "inputCubeDimension": cube.size, "inputCubeData": cube.data, "inputColorSpace": space])
+                }
+                if zebra {
+                    graded = graded.applyingFilter("CIColorCube", parameters: [
+                        "inputCubeDimension": ZebraFilter.dimension, "inputCubeData": ZebraFilter.data])
+                }
+                graded = graded.cropped(to: base.extent)
+                c.resume(returning: Self.ciContext.createCGImage(graded, from: base.extent) ?? raw)
+            }
+        }
         if let image, braw === handle { brawImage = image }
     }
 
@@ -145,18 +214,15 @@ final class PlayerModel {
     }
 
     /// Raccourcis du lecteur. Retourne true si la touche est traitée.
-    func handleKey(chars: String, keyCode: UInt16, shift: Bool) -> Bool {
+    /// Avance/recul image par image : exclusivement J/L (plus les flèches gauche/droite, réservées à la
+    /// navigation entre clips - voir AppModel.installKeyMonitor).
+    func handleKey(chars: String, shift: Bool) -> Bool {
         guard clip != nil else { return false }
-        switch keyCode {
-        case 123: step(shift ? -10 : -1); return true
-        case 124: step(shift ? 10 : 1); return true
-        default: break
-        }
+        activityTick += 1
         switch chars.lowercased() {
-        case " ": togglePlay()
-        case "k": pause()
-        case "l": faster()
-        case "j": reverse()
+        case " ", "k": togglePlay()
+        case "j": step(shift ? -10 : -1)
+        case "l": step(shift ? 10 : 1)
         case "i": markIn = time
         case "o": markOut = time
         case "m": addMarker()
@@ -183,17 +249,49 @@ final class PlayerModel {
     func removeSubclip(_ s: Subclip) { subclips.removeAll { $0.id == s.id }; let c = catalog; Task { await c.deleteSubclip(id: s.id) } }
 
     // MARK: LUT .cube
+    /// Choisit (ou efface, avec `nil`) le LUT : l'active aussitôt.
     func applyLUT(_ url: URL?) {
         lutURL = url; lutName = url?.deletingPathExtension().lastPathComponent
-        guard let item = player.currentItem else { return }
-        guard let url, let cube = Self.parseCube(url) else { item.videoComposition = nil; if url != nil { lutURL = nil; lutName = nil }; return }
-        let size = cube.size, data = cube.data
-        let space = CGColorSpace(name: CGColorSpace.sRGB)!
-        item.videoComposition = AVVideoComposition(asset: item.asset, applyingCIFiltersWithHandler: { request in
-            let out = request.sourceImage.clampedToExtent().applyingFilter("CIColorCubeWithColorSpace", parameters: [
-                "inputCubeDimension": size, "inputCubeData": data, "inputColorSpace": space]).cropped(to: request.sourceImage.extent)
-            request.finish(with: out, context: nil)
-        })
+        guard let url, let cube = Self.parseCube(url) else {
+            lutCube = nil; lutEnabled = false
+            if url != nil { lutURL = nil; lutName = nil }
+            updateComposition()
+            return
+        }
+        lutCube = cube; lutEnabled = true
+        updateComposition()
+    }
+
+    /// Bascule le LUT déjà choisi sans l'oublier (symbole à côté du nom du LUT, comportement Kyno).
+    func toggleLUT() {
+        guard lutURL != nil else { return }
+        lutEnabled.toggle()
+        updateComposition()
+    }
+
+    /// Applique (ou retire) le rendu du LUT actif sur le flux en cours : AVPlayer via une composition vidéo, BRAW en redessinant l'image affichée.
+    private func updateComposition() {
+        if let item = player.currentItem {
+            let cube = lutEnabled ? lutCube : nil, zebra = zebraEnabled
+            if cube != nil || zebra {
+                let space = CGColorSpace(name: CGColorSpace.sRGB)!
+                item.videoComposition = AVVideoComposition(asset: item.asset, applyingCIFiltersWithHandler: { request in
+                    var img = request.sourceImage.clampedToExtent()
+                    if let cube {
+                        img = img.applyingFilter("CIColorCubeWithColorSpace", parameters: [
+                            "inputCubeDimension": cube.size, "inputCubeData": cube.data, "inputColorSpace": space])
+                    }
+                    if zebra {
+                        img = img.applyingFilter("CIColorCube", parameters: [
+                            "inputCubeDimension": ZebraFilter.dimension, "inputCubeData": ZebraFilter.data])
+                    }
+                    request.finish(with: img.cropped(to: request.sourceImage.extent), context: nil)
+                })
+            } else {
+                item.videoComposition = nil
+            }
+        }
+        if usesBRAW { showBRAWFrame(at: time) }   // redessine l'image déjà affichée avec (ou sans) la LUT/le zebra
     }
 
     /// Lit un fichier .cube 3D : (taille, données RGBA flottantes).

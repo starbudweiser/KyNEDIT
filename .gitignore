@@ -6,3 +6,4 @@ PASSATION_*.md
 vendor/
 Sources/SDKs/
 dist/
+build/

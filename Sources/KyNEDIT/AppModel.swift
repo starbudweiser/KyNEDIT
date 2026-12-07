@@ -22,6 +22,15 @@ final class AppModel {
     var colorFilter = 0 { didSet { refresh() } }
     var heightMin = 0 { didSet { refresh(); probeMissing() } }
     var fpsFilter = 0.0 { didSet { refresh(); probeMissing() } }
+    /// Inclut les sous-dossiers du dossier ouvert (vue à plat) ; désactivé par défaut, seul le dossier courant est listé.
+    var includeSubfolders = false { didSet { refresh() } }
+    /// Vrai pendant que la visionneuse plein écran est ouverte : les flèches gauche/droite changent de clip au lieu d'avancer image par image.
+    var fullScreen = false
+    /// Bug d'AppKit qui rogne par moments les bords de la fenêtre (colonne de dossiers, inspecteur) après un
+    /// changement de forme du contenu : seule une reconstruction complète des vues concernées (un changement
+    /// d'identité SwiftUI, via `.id()`) s'est montrée fiable contre lui. Incrémenté à chaque déclencheur connu
+    /// (redimensionnement du panneau, sélection, déploiement d'un dossier) pour forcer cette reconstruction.
+    var layoutToken = 0
     private var probeTask: Task<Void, Never>?
 
     /// Lit en arrière-plan les en-têtes des vidéos du dossier (quelques-unes à la fois) pour que les filtres de résolution et de cadence les voient.
@@ -43,12 +52,17 @@ final class AppModel {
     }
     var focusTick = 0 // change à chaque sélection : le panneau lecteur reprend alors le clavier (sinon la recherche le garde)
     var gridMode = true
+    /// Largeur réelle de ClipGrid (mise à jour par ContentView) et nombre de colonnes qui en découle, pour que
+    /// haut/bas en vue grille sautent d'une vraie rangée (voir ClipGridLayout.columns).
+    var gridWidth: CGFloat = 0
+    var gridColumns: Int { ClipGridLayout.columns(for: gridWidth) }
     var root: URL?
     var clips: [Clip] = []
     var query = "" { didSet { refresh() } }
     var scanning = false
     var scanned = 0
     var volumes: [URL] = []
+    var volumeNodes: [FolderTreeNode] = []
     private var lastRefresh = 0
     private var scanTask: Task<Void, Never>?
     private var listTask: Task<Void, Never>?
@@ -65,11 +79,40 @@ final class AppModel {
                 }
                 guard let self, self.selected != nil, !flags.contains(.command) else { return false }
                 if (NSApp.keyWindow ?? NSApp.mainWindow ?? NSApp.windows.first)?.firstResponder is NSText { return false }
+                if self.fullScreen {
+                    switch code {
+                    case 123, 126: self.previousClip(); return true  // flèche gauche/haut : clip précédent
+                    case 124, 125: self.nextClip(); return true       // flèche droite/bas : clip suivant
+                    case 53: self.closeFullScreen(); return true      // échap : quitte le plein écran
+                    default: break
+                    }
+                } else if self.gridMode {
+                    // Vue grille : gauche/droite avancent d'une case dans l'ordre de lecture - comme `clips` est
+                    // déjà dans cet ordre (même ordre que la grille, ligne par ligne), ça saute naturellement à la
+                    // rangée suivante/précédente en bout de ligne, sans calcul de colonne. Haut/bas sautent d'une
+                    // rangée entière (gridColumns cases, voir ClipGridLayout.columns).
+                    switch code {
+                    case 123: self.previousClip(); return true
+                    case 124: self.nextClip(); return true
+                    case 126: self.moveGrid(-self.gridColumns); return true
+                    case 125: self.moveGrid(self.gridColumns); return true
+                    default: break
+                    }
+                } else {
+                    // Vue en liste : haut/bas parcourent les clips dans leur ordre d'affichage ; gauche/droite ne
+                    // font rien (l'avance image par image se fait désormais uniquement via J/L, voir PlayerModel).
+                    switch code {
+                    case 126: self.previousClip(); return true
+                    case 125: self.nextClip(); return true
+                    case 123, 124: return true
+                    default: break
+                    }
+                }
                 if let sel = self.selected, let d = Int(chars), (0...8).contains(d) {
                     if d <= 5 { self.setRating(sel, d == 0 ? self.metaFor(sel).rating : d) } else { self.setColor(sel, d - 5) }
                     return true
                 }
-                return self.player.handleKey(chars: chars, keyCode: code, shift: flags.contains(.shift))
+                return self.player.handleKey(chars: chars, shift: flags.contains(.shift))
             }
             return handled ? nil : e
         }
@@ -93,6 +136,93 @@ final class AppModel {
         selected = clip; selection.insert(clip.path); focusTick += 1
         (NSApp.mainWindow ?? NSApp.windows.first)?.makeFirstResponder(nil) // la recherche lâche le clavier : les touches vont au lecteur
         Task { let info = await thumbs.load(clip).info; selectedInfo = info; await player.open(clip, info: info) }
+    }
+
+    /// Double-clic sur une carte : sélectionne le clip et ouvre la visionneuse plein écran.
+    /// Remplace la sélection (comme les flèches en plein écran, voir plus bas) : sinon un double-clic alors que
+    /// plusieurs cartes étaient déjà sélectionnées (Cmd/Maj-clic précédent) en laissait plusieurs cochées à la fois.
+    func openFullScreen(_ clip: Clip) {
+        selection = [clip.path]
+        select(clip)
+        fullScreen = true
+        FullScreenPlayer.present(model: self)
+    }
+    func closeFullScreen() {
+        fullScreen = false
+        FullScreenPlayer.dismiss(model: self)
+    }
+
+    /// Cmd+F / menu « Ouvrir en plein écran » : le clip déjà sélectionné est déjà chargé dans le lecteur,
+    /// contrairement à `openFullScreen(_:)` (double-clic sur une carte) il n'y a donc rien à resélectionner.
+    func openSelectedFullScreen() {
+        guard selected != nil, !fullScreen else { return }
+        fullScreen = true
+        FullScreenPlayer.present(model: self)
+    }
+
+    /// Flèches gauche/droite (+ haut/bas) en plein écran, et haut/bas en vue liste : clip précédent/suivant
+    /// dans la liste affichée.
+    /// Remplace la sélection (au lieu d'y ajouter) : sinon chaque flèche laisserait un clip de plus coché dans l'explorateur.
+    func previousClip() {
+        guard let sel = selected, let i = clips.firstIndex(where: { $0.path == sel.path }), i > 0 else { return }
+        selection = [clips[i - 1].path]; select(clips[i - 1])
+    }
+    func nextClip() {
+        guard let sel = selected, let i = clips.firstIndex(where: { $0.path == sel.path }), i < clips.count - 1 else { return }
+        selection = [clips[i + 1].path]; select(clips[i + 1])
+    }
+    /// Haut/bas en vue grille : saute d'une rangée entière (même colonne). Rien ne se passe si la rangée visée
+    /// n'a pas de case à cette colonne (dernière rangée incomplète, ou déjà en haut/bas).
+    func moveGrid(_ delta: Int) {
+        guard let sel = selected, let i = clips.firstIndex(where: { $0.path == sel.path }) else { return }
+        let j = i + delta
+        guard clips.indices.contains(j) else { return }
+        selection = [clips[j].path]; select(clips[j])
+    }
+
+    /// Cmd+Suppr / menu « Supprimer » : demande confirmation (Entrée valide, comme `confirmReplace` dans
+    /// AtelierView) puis met les clips sélectionnés à la corbeille — jamais une suppression définitive.
+    var canDelete: Bool { !selection.isEmpty || selected != nil }
+
+    func requestDelete() {
+        let chosen = clips.filter { selection.contains($0.path) }
+        let list = chosen.isEmpty ? (selected.map { [$0] } ?? []) : chosen
+        guard !list.isEmpty else { return }
+        let a = NSAlert()
+        a.alertStyle = .critical
+        a.messageText = list.count == 1 ? L("delete.title.one", list[0].name) : L("delete.title", list.count)
+        a.informativeText = L("delete.body")
+        a.addButton(withTitle: L("delete.ok"))
+        a.addButton(withTitle: L("rename.cancel").capitalized)
+        guard a.runModal() == .alertFirstButtonReturn else { return }
+        performDelete(list)
+    }
+
+    private func performDelete(_ list: [Clip]) {
+        var removed: [Clip] = [], failedNames: [String] = []
+        for c in list {
+            do { try FileManager.default.trashItem(at: URL(fileURLWithPath: c.path), resultingItemURL: nil); removed.append(c) }
+            catch { failedNames.append(c.name) }
+        }
+        if !removed.isEmpty {
+            let paths = Set(removed.map { $0.path })
+            clips.removeAll { paths.contains($0.path) }
+            selection.subtract(paths)
+            for p in paths { meta.removeValue(forKey: p) }
+            if let sel = selected, paths.contains(sel.path) {
+                if let next = clips.first(where: { selection.contains($0.path) }) { select(next) } else { deselect() }
+            }
+            let catalog = catalog
+            Task { await catalog.forget(paths: Array(paths)) }
+        }
+        if !failedNames.isEmpty {
+            let a = NSAlert()
+            a.alertStyle = .warning
+            a.messageText = L("delete.error.title")
+            a.informativeText = failedNames.joined(separator: ", ")
+            a.addButton(withTitle: L("delete.error.ok"))
+            a.runModal()
+        }
     }
 
     // MARK: métadonnées
@@ -160,6 +290,10 @@ final class AppModel {
     func reloadVolumes() {
         volumes = FileManager.default.mountedVolumeURLs(includingResourceValuesForKeys: [.volumeNameKey],
                                                         options: [.skipHiddenVolumes]) ?? []
+        volumeNodes = volumes.map { v in
+            let name = (try? v.resourceValues(forKeys: [.volumeNameKey]))?.volumeName
+            return FolderTreeNode(url: v, displayName: name)
+        }
     }
 
     func chooseFolder() {
@@ -168,8 +302,27 @@ final class AppModel {
         if panel.runModal() == .OK, let url = panel.url { open(url) }
     }
 
+    /// Déploie l'arbre du volet latéral jusqu'au dossier donné (et le sélectionne) : utilisé quand on ouvre un dossier
+    /// via « Ouvrir un dossier », pour que l'explorateur de dossiers reflète tout de suite où on se trouve.
+    func revealInTree(_ url: URL) {
+        let target = url.standardizedFileURL
+        guard let vol = volumeNodes.first(where: { target.path.hasPrefix($0.url.standardizedFileURL.path) }) else { return }
+        vol.expanded = true
+        var current = vol
+        var accumulated = vol.url.standardizedFileURL
+        let remainder = target.path.dropFirst(accumulated.path.count).split(separator: "/").map(String.init)
+        for comp in remainder {
+            current.loadChildrenIfNeeded()
+            accumulated = accumulated.appendingPathComponent(comp)
+            guard let child = current.children?.first(where: { $0.url.standardizedFileURL.path == accumulated.path }) else { break }
+            child.expanded = true
+            current = child
+        }
+    }
+
     func open(_ url: URL) {
         scanTask?.cancel()
+        revealInTree(url)
         root = url; clips = []; scanned = 0; lastRefresh = 0; scanning = true
         scanCounter += 1
         let id = scanCounter, catalog = catalog
@@ -227,11 +380,11 @@ final class AppModel {
     func refresh() {
         guard let root else { return }
         listTask?.cancel()
-        let q = query, catalog = catalog, path = root.path, rMin = ratingMin, colorF = colorFilter, hMin = heightMin, fpsF = fpsFilter
+        let q = query, catalog = catalog, path = root.path, rMin = ratingMin, colorF = colorFilter, hMin = heightMin, fpsF = fpsFilter, recursive = includeSubfolders
         listTask = Task {
             try? await Task.sleep(for: .milliseconds(120)) // regroupe les frappes
             if Task.isCancelled { return }
-            let result = await catalog.list(root: path, query: q, ratingMin: rMin, color: colorF, minHeight: hMin, fps: fpsF)
+            let result = await catalog.list(root: path, query: q, ratingMin: rMin, color: colorF, minHeight: hMin, fps: fpsF, recursive: recursive)
             if !Task.isCancelled { clips = result }
             if selected == nil, let name = ProcessInfo.processInfo.environment["KYNEDIT_SELECT"], let c = result.first(where: { $0.name.contains(name) }) {
                 select(c) // sélection automatique pour les essais

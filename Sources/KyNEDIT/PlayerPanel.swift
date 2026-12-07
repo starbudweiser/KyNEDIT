@@ -15,6 +15,12 @@ final class PlayerLayerView: NSView {
         playerLayer.videoGravity = .resizeAspect; layer?.addSublayer(playerLayer)
     }
     required init?(coder: NSCoder) { fatalError() }
+    // `layout()` seul ne suffit pas : AppKit ne le rappelle pas de façon fiable à chaque redimensionnement
+    // de cette vue imbriquée dans SwiftUI (vu : la sous-couche vidéo reste bloquée à sa toute première
+    // taille, carrée, tant qu'aucun nouveau passage de mise en page n'est déclenché — d'où l'image qui
+    // « ne remplit pas » le cadre). `setFrameSize` est en revanche toujours appelé par AppKit quand la
+    // taille réelle de la vue change : on y resynchronise aussi la sous-couche, sans action implicite.
+    override func setFrameSize(_ newSize: NSSize) { super.setFrameSize(newSize); CATransaction.begin(); CATransaction.setDisableActions(true); playerLayer.frame = bounds; CATransaction.commit() }
     override func layout() { super.layout(); playerLayer.frame = bounds }
 }
 
@@ -24,18 +30,14 @@ struct PlayerPanel: View {
 
     var body: some View {
         HStack(spacing: 0) {
-            ZStack {
-                Color.black
-                if p.usesBRAW { if let img = p.brawImage { Image(decorative: img, scale: 1).resizable().aspectRatio(contentMode: .fit) } }
-                else if p.playable { VideoSurface(player: p.player) }
-                else { Text(L(p.clip?.isRaw == true ? "player.raw" : "player.unsupported")).font(.system(size: 12)).foregroundColor(Socle.subtle).multilineTextAlignment(.center).padding(16) }
-            }
+            ZStack { Color.black; ClipSurface(model: model) }
             .frame(width: 400, height: 225).frame(maxHeight: .infinity)
             Divider().overlay(Socle.border)
             VStack(alignment: .leading, spacing: 10) {
                 HStack {
                     Text(p.clip?.name ?? "").font(.system(size: 13, weight: .semibold)).foregroundColor(Socle.textStrong).lineLimit(1)
                     Spacer()
+                    ZoomControl(model: model)
                     Text("✕").foregroundColor(Socle.muted).contentShape(Rectangle()).onTapGesture { model.deselect() }
                 }
                 HStack(spacing: 14) {
@@ -49,8 +51,15 @@ struct PlayerPanel: View {
                 HStack(spacing: 8) {
                     button(L("player.marker")) { p.addMarker() }
                     button(L("player.subclip"), main: true) { p.addSubclip() }
-                    button(p.lutName.map { $0.count > 12 ? String($0.prefix(12)) + "…" : $0 } ?? L("player.lut")) { chooseLUT() }
-                    if p.lutName != nil { button("✕") { p.applyLUT(nil) }.help(L("player.nolut")) }
+                    ViewMenu(model: model)
+                    if p.lutName != nil {
+                        Text(p.lutName!.count > 14 ? String(p.lutName!.prefix(14)) + "…" : p.lutName!)
+                            .font(.system(size: 11)).foregroundColor(Socle.subtle).lineLimit(1)
+                        Text(p.lutEnabled ? "●" : "○").font(.system(size: 13)).frame(width: 28, height: 28)
+                            .foregroundColor(p.lutEnabled ? Socle.accentText : Socle.subtle)
+                            .contentShape(Rectangle()).onTapGesture { p.toggleLUT() }
+                            .help(p.lutEnabled ? L("player.lut.on") : L("player.lut.off"))
+                    }
                     Spacer(minLength: 4)
                     ForEach(NLE.allCases, id: \.self) { n in button(n.title.uppercased()) { model.sendToNLE(n) }.help(L("exchange.hint")) }
                 }
@@ -69,11 +78,6 @@ struct PlayerPanel: View {
         .frame(height: 300).background(Socle.surface)
     }
 
-    private func chooseLUT() {
-        let panel = NSOpenPanel(); panel.allowedContentTypes = [.init(filenameExtension: "cube")!]; panel.allowsMultipleSelection = false
-        if panel.runModal() == .OK, let url = panel.url { p.applyLUT(url) }
-    }
-
     @ViewBuilder private func list(_ title: String, _ rows: [(Int64, String, () -> Void, () -> Void)]) -> some View {
         VStack(alignment: .leading, spacing: 3) {
             Text(title.uppercased()).font(.system(size: 10.5)).tracking(0.8).foregroundColor(Socle.subtle)
@@ -87,6 +91,18 @@ struct PlayerPanel: View {
                 }
             }
         }.frame(maxWidth: .infinity, alignment: .topLeading)
+    }
+}
+
+/// Contenu récursif du menu LUT : un item par .cube, un sous-menu par dossier de catégorie DaVinci.
+struct LUTMenuContent: View {
+    let nodes: [LUTNode]
+    let onPick: (URL) -> Void
+    var body: some View {
+        ForEach(nodes) { n in
+            if n.isFolder { Menu(n.name) { LUTMenuContent(nodes: n.children, onPick: onPick) } }
+            else { Button(n.name) { onPick(n.url!) } }
+        }
     }
 }
 

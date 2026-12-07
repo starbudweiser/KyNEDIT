@@ -177,7 +177,12 @@ final class AtelierModel {
         case 36, 76: addCurrent(); return true
         case 126: go(-1); return true
         case 125: go(1); return true
-        default: return player.handleKey(chars: chars, keyCode: keyCode, shift: flags.contains(.shift))
+        // Haut/bas sont pris par go(-1)/go(1) ci-dessus (navigation dans la liste de l'atelier, pas de la
+        // grille/liste de l'explorateur) ; gauche/droite restent donc ici l'avance image par image, contrairement
+        // à l'explorateur et au plein écran où ils naviguent désormais entre clips (voir AppModel.installKeyMonitor).
+        case 123: player.step(flags.contains(.shift) ? -10 : -1); return true
+        case 124: player.step(flags.contains(.shift) ? 10 : 1); return true
+        default: return player.handleKey(chars: chars, shift: flags.contains(.shift))
         }
     }
 }

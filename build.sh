@@ -1,9 +1,9 @@
 #!/bin/bash
-# Compile KyNEDIT, assemble l'.app, la signe (sign_app.sh) et l'installe dans Applications Personnelles.
+# Compile KyNEDIT, assemble l'.app, la signe ad-hoc et l'installe dans ./build.
 set -euo pipefail
 cd "$(dirname "$0")"
 NAME=kYNEDIT; TARGET=KyNEDIT; BUNDLE_ID=com.starbudweiser.kynedit; VERSION="${1:-0.1.0}"
-DEST="${DEST:-$HOME/Applications/Applications Personnelles}"
+DEST="${DEST:-./build}"
 swift build -c release --arch arm64
 BIN="$(swift build -c release --arch arm64 --show-bin-path)/$TARGET"
 APP="$DEST/$NAME.app"
@@ -36,5 +36,5 @@ cat > "$APP/Contents/Info.plist" <<PL
 <key>CFBundleLocalizations</key><array><string>fr</string><string>en</string><string>es</string><string>it</string></array>
 </dict></plist>
 PL
-"/Volumes/OWC 6To/TAF/DEV/_TOOLS/sign_app.sh" "$APP" "$VERSION"
+codesign -s - --force --deep "$APP"
 echo "Installé : $APP"
