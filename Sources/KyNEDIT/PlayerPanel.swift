@@ -15,7 +15,9 @@ final class PlayerLayerView: NSView {
         playerLayer.videoGravity = .resizeAspect; layer?.addSublayer(playerLayer)
     }
     required init?(coder: NSCoder) { fatalError() }
-    override func layout() { super.layout(); playerLayer.frame = bounds }
+    override func layout() { super.layout(); sync() }
+    override func setFrameSize(_ s: NSSize) { super.setFrameSize(s); sync() }
+    private func sync() { CATransaction.begin(); CATransaction.setDisableActions(true); playerLayer.frame = bounds; CATransaction.commit() }
 }
 
 struct PlayerPanel: View {
@@ -24,13 +26,9 @@ struct PlayerPanel: View {
 
     var body: some View {
         HStack(spacing: 0) {
-            ZStack {
-                Color.black
-                if p.usesBRAW { if let img = p.brawImage { Image(decorative: img, scale: 1).resizable().aspectRatio(contentMode: .fit) } }
-                else if p.playable { VideoSurface(player: p.player) }
-                else { Text(L(p.clip?.isRaw == true ? "player.raw" : "player.unsupported")).font(.system(size: 12)).foregroundColor(Socle.subtle).multilineTextAlignment(.center).padding(16) }
-            }
-            .frame(width: 400, height: 225).frame(maxHeight: .infinity)
+            Group { if model.viewer { Color.black } else { PreviewSurface(model: model) } }
+                .overlay(alignment: .topTrailing) { PreviewControls(model: model).padding(6) }
+                .frame(minWidth: 280, maxWidth: 400).frame(maxHeight: .infinity)
             Divider().overlay(Socle.border)
             VStack(alignment: .leading, spacing: 10) {
                 HStack {
@@ -46,13 +44,9 @@ struct PlayerPanel: View {
                         .font(.system(size: 11).monospacedDigit()).foregroundColor(Socle.subtle)
                 }
                 Timeline(model: p)
-                HStack(spacing: 8) {
-                    button(L("player.marker")) { p.addMarker() }
-                    button(L("player.subclip"), main: true) { p.addSubclip() }
-                    button(p.lutName.map { $0.count > 12 ? String($0.prefix(12)) + "…" : $0 } ?? L("player.lut")) { chooseLUT() }
-                    if p.lutName != nil { button("✕") { p.applyLUT(nil) }.help(L("player.nolut")) }
-                    Spacer(minLength: 4)
-                    ForEach(NLE.allCases, id: \.self) { n in button(n.title.uppercased()) { model.sendToNLE(n) }.help(L("exchange.hint")) }
+                ViewThatFits(in: .horizontal) {   // une rangée si la place suffit, sinon deux
+                    HStack(spacing: 8) { markButtons; Spacer(minLength: 4); nleButtons }
+                    VStack(alignment: .leading, spacing: 8) { HStack(spacing: 8) { markButtons }; HStack(spacing: 8) { nleButtons } }
                 }
                 if let m = model.exchangeMessage {
                     HStack(spacing: 10) {
@@ -67,6 +61,16 @@ struct PlayerPanel: View {
             }.padding(16).frame(maxWidth: .infinity, alignment: .topLeading)
         }
         .frame(height: 300).background(Socle.surface)
+    }
+
+    @ViewBuilder private var markButtons: some View {
+        button(L("player.marker")) { p.addMarker() }
+        button(L("player.subclip"), main: true) { p.addSubclip() }
+        button(p.lutName.map { $0.count > 12 ? String($0.prefix(12)) + "…" : $0 } ?? L("player.lut")) { chooseLUT() }
+        if p.lutName != nil { button("✕") { p.applyLUT(nil) }.help(L("player.nolut")) }
+    }
+    private var nleButtons: some View {
+        ForEach(NLE.allCases, id: \.self) { n in button(n.title.uppercased()) { model.sendToNLE(n) }.help(L("exchange.hint")) }
     }
 
     private func chooseLUT() {

@@ -20,6 +20,9 @@ final class PlayerModel {
     /// Clip Blackmagic RAW : images décodées une à une par le SDK (AVPlayer ne lit pas ce format).
     var usesBRAW = false
     var brawImage: CGImage?
+    var zoom = 0   // 0 : ajusté ; sinon pourcentage de la taille réelle
+    /// Aperçu coupé : plus aucun décodage d'image RAW (le son des autres clips continue).
+    var previewOff = false { didSet { if !previewOff && usesBRAW { showBRAWFrame(at: time) } } }
     private var braw: RawDecoder?
     private var brawTask: Task<Void, Never>?
     private var playLoop: Task<Void, Never>?
@@ -78,7 +81,7 @@ final class PlayerModel {
                 let t = t0 + Date().timeIntervalSince(wall0) * speed
                 if t < 0 || t > self.duration { self.pause(); self.time = max(0, min(self.duration, t)); break }
                 self.time = t
-                await self.decodeBRAW(at: t)
+                if self.previewOff { try? await Task.sleep(for: .milliseconds(40)) } else { await self.decodeBRAW(at: t) }
             }
         }
     }
@@ -90,7 +93,7 @@ final class PlayerModel {
 
     /// Décode (hors du fil principal) l'image BRAW à l'instant `t` et l'affiche.
     private func decodeBRAW(at t: Double) async {
-        guard let handle = braw else { return }
+        guard let handle = braw, !previewOff else { return }
         let index = brawIndex(t)
         let image: CGImage? = await withCheckedContinuation { c in DispatchQueue.global(qos: .userInitiated).async { c.resume(returning: handle.cgImage(index, scale: 2)) } }
         if let image, braw === handle { brawImage = image }

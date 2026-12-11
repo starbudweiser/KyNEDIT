@@ -12,6 +12,33 @@ final class AppModel {
     let offload = OffloadModel()
     let atelier: AtelierModel
     var tab: Tab = .explorer
+    static weak var current: AppModel?   // pour la commande de menu « plein écran »
+    var tree: [FolderNode] = []
+    var subfolders = UserDefaults.standard.object(forKey: "subfolders") as? Bool ?? true { didSet { UserDefaults.standard.set(subfolders, forKey: "subfolders"); refresh() } }
+    var viewer = false
+    private var enteredFullScreen = false
+
+    // MARK: visionneuse plein écran
+    func openViewer(_ clip: Clip? = nil) {
+        if let clip, selected?.path != clip.path { selection = [clip.path]; select(clip) }
+        guard let c = selected, c.kind == .video, tab == .explorer, !viewer else { return }
+        viewer = true
+        (NSApp.mainWindow ?? NSApp.windows.first)?.makeFirstResponder(nil)
+        if ProcessInfo.processInfo.environment["KYNEDIT_NOFS"] == nil, let w = NSApp.mainWindow ?? NSApp.windows.first, !w.styleMask.contains(.fullScreen) {
+            enteredFullScreen = true; w.toggleFullScreen(nil)
+        }
+    }
+    func closeViewer() {
+        viewer = false
+        if enteredFullScreen, let w = NSApp.mainWindow ?? NSApp.windows.first, w.styleMask.contains(.fullScreen) { w.toggleFullScreen(nil) }
+        enteredFullScreen = false
+    }
+    /// Clip précédent ou suivant : remplace la sélection, ne l'étend jamais.
+    func stepClip(_ d: Int) {
+        let videos = clips.filter { $0.kind == .video }
+        guard let s = selected, let i = videos.firstIndex(where: { $0.path == s.path }), videos.indices.contains(i + d) else { return }
+        selection = [videos[i + d].path]; select(videos[i + d])
+    }
     var queueNote: String?   // retour après « Ajouter à la file » (disparaît seul)
     var selected: Clip?
     var selection: Set<String> = []
@@ -64,6 +91,16 @@ final class AppModel {
                     return self.atelier.handleKey(chars: chars, keyCode: code, flags: flags)
                 }
                 guard let self, self.selected != nil, !flags.contains(.command) else { return false }
+                if self.viewer {
+                    switch code {
+                    case 53: self.closeViewer(); return true
+                    case 123: self.stepClip(-1); return true
+                    case 124: self.stepClip(1); return true
+                    default: break
+                    }
+                    if chars == "," { self.player.step(-1); return true }
+                    if chars == "." { self.player.step(1); return true }
+                }
                 if (NSApp.keyWindow ?? NSApp.mainWindow ?? NSApp.windows.first)?.firstResponder is NSText { return false }
                 if let sel = self.selected, let d = Int(chars), (0...8).contains(d) {
                     if d <= 5 { self.setRating(sel, d == 0 ? self.metaFor(sel).rating : d) } else { self.setColor(sel, d - 5) }
@@ -75,7 +112,7 @@ final class AppModel {
         }
     }
 
-    init() { thumbs = ThumbService(catalog: catalog); player = PlayerModel(catalog: catalog); atelier = AtelierModel(catalog: catalog); atelier.app = self; reloadVolumes() }
+    init() { thumbs = ThumbService(catalog: catalog); player = PlayerModel(catalog: catalog); atelier = AtelierModel(catalog: catalog); atelier.app = self; reloadVolumes(); Self.current = self }
 
     /// Clic sur une carte : simple = ce clip seul ; Cmd = ajoute ou retire ; Maj = plage depuis le clip précédemment sélectionné.
     func click(_ clip: Clip) {
@@ -160,6 +197,7 @@ final class AppModel {
     func reloadVolumes() {
         volumes = FileManager.default.mountedVolumeURLs(includingResourceValuesForKeys: [.volumeNameKey],
                                                         options: [.skipHiddenVolumes]) ?? []
+        tree = volumes.map { FolderNode(url: $0, name: (try? $0.resourceValues(forKeys: [.volumeNameKey]).volumeName) ?? $0.lastPathComponent) }
     }
 
     func chooseFolder() {
@@ -171,6 +209,8 @@ final class AppModel {
     func open(_ url: URL) {
         scanTask?.cancel()
         root = url; clips = []; scanned = 0; lastRefresh = 0; scanning = true
+        let nodes = tree
+        Task { await FolderNode.reveal(url, in: nodes) }
         scanCounter += 1
         let id = scanCounter, catalog = catalog
         let metaRoot = url.path
@@ -227,14 +267,15 @@ final class AppModel {
     func refresh() {
         guard let root else { return }
         listTask?.cancel()
-        let q = query, catalog = catalog, path = root.path, rMin = ratingMin, colorF = colorFilter, hMin = heightMin, fpsF = fpsFilter
+        let q = query, catalog = catalog, path = root.path, rMin = ratingMin, colorF = colorFilter, hMin = heightMin, fpsF = fpsFilter, rec = subfolders
         listTask = Task {
             try? await Task.sleep(for: .milliseconds(120)) // regroupe les frappes
             if Task.isCancelled { return }
-            let result = await catalog.list(root: path, query: q, ratingMin: rMin, color: colorF, minHeight: hMin, fps: fpsF)
+            let result = await catalog.list(root: path, query: q, ratingMin: rMin, color: colorF, minHeight: hMin, fps: fpsF, recursive: rec)
             if !Task.isCancelled { clips = result }
             if selected == nil, let name = ProcessInfo.processInfo.environment["KYNEDIT_SELECT"], let c = result.first(where: { $0.name.contains(name) }) {
                 select(c) // sélection automatique pour les essais
+                if let z = Int(ProcessInfo.processInfo.environment["KYNEDIT_ZOOM"] ?? "") { player.zoom = z } // essai : zoom
                 try? await Task.sleep(for: .seconds(1))
                 if let n = Int(ProcessInfo.processInfo.environment["KYNEDIT_MULTI"] ?? "") { for c in result.filter({ $0.kind == .video }).prefix(n) { selection.insert(c.path) } } // essai : sélection multiple
                 if let lut = ProcessInfo.processInfo.environment["KYNEDIT_LUT"] { player.applyLUT(URL(fileURLWithPath: lut)) }

@@ -6,6 +6,7 @@ enum Tab: CaseIterable { case explorer, atelier, convert, offload, exports, perf
 
 struct ContentView: View {
     @State private var model = AppModel()
+    @AppStorage("sidebarWidth") private var sidebarWidth = 210.0
     private var tab: Tab { get { model.tab } nonmutating set { model.tab = newValue } }
     private let updateTimer = Timer.publish(every: 600, on: .main, in: .common).autoconnect()
 
@@ -34,9 +35,11 @@ struct ContentView: View {
             else if tab == .convert { ConvertView(app: model) }
             else if tab == .offload { OffloadView(m: model.offload) }
             else if tab == .exports { ExportsView(queue: model.exports) }
-            else { HStack(spacing: 0) {
-                Sidebar(model: model).frame(width: 200)
-                Divider().overlay(Socle.border)
+            else { GeometryReader { geo in
+              let side = max(160, min(sidebarWidth, geo.size.width - 900))   // la grille et l'inspecteur gardent leur place
+              HStack(spacing: 0) {
+                Sidebar(model: model).frame(width: side)
+                ResizeHandle(width: $sidebarWidth, current: side)
                 VStack(spacing: 0) {
                     HStack(spacing: 0) {
                         Group {
@@ -53,8 +56,9 @@ struct ContentView: View {
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity).background(Socle.bg)
-            } }
+            } } }
         }
+        .overlay { if model.viewer { ViewerView(model: model) } }
         .background(Socle.bg)
         .ignoresSafeArea(.container, edges: .top)
         .onAppear { model.installKeyMonitor() }
@@ -63,7 +67,8 @@ struct ContentView: View {
         .onAppear { // au lancement : fenêtre à taille raisonnable, centrée dans l'écran
             DispatchQueue.main.async {
                 guard let w = NSApp.windows.first(where: { $0.isVisible && $0.canBecomeMain }), let v = (NSScreen.screens.first ?? NSScreen.main)?.visibleFrame else { return }
-                let size = NSSize(width: min(1466, v.width * 0.95), height: min(1030, v.height * 0.95))
+                let env = ProcessInfo.processInfo.environment   // KYNEDIT_W / KYNEDIT_H : taille imposée pour les essais
+                let size = NSSize(width: Double(env["KYNEDIT_W"] ?? "") ?? min(1466, v.width * 0.95), height: Double(env["KYNEDIT_H"] ?? "") ?? min(1030, v.height * 0.95))
                 w.styleMask.insert(.fullSizeContentView); w.titlebarAppearsTransparent = true; w.titleVisibility = .hidden
                 TrafficLights.install(w)
                 w.setFrame(NSRect(x: v.midX - size.width / 2, y: v.midY - size.height / 2, width: size.width, height: size.height), display: true)
@@ -95,27 +100,6 @@ struct EmptyState: View {
             button(L("action.open"), main: true) { model.chooseFolder() }
             Text(L("empty.note")).font(.system(size: 11)).foregroundColor(Socle.subtle)
         }
-    }
-}
-
-struct Sidebar: View {
-    let model: AppModel
-    var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 2) {
-                Text(L("sidebar.volumes").uppercased()).font(.system(size: 10.5)).tracking(0.8)
-                    .foregroundColor(Socle.subtle).padding(.bottom, 6)
-                ForEach(model.volumes, id: \.self) { v in
-                    let name = (try? v.resourceValues(forKeys: [.volumeNameKey]).volumeName) ?? v.lastPathComponent
-                    Text(name).font(.system(size: 12)).lineLimit(1)
-                        .foregroundColor(model.root == v ? Socle.textStrong : Socle.text)
-                        .frame(maxWidth: .infinity, alignment: .leading).padding(.vertical, 4).padding(.horizontal, 8)
-                        .background(model.root == v ? Color(hex: 0x303030) : .clear, in: RoundedRectangle(cornerRadius: 4))
-                        .contentShape(Rectangle()).onTapGesture { model.open(v) }
-                }
-            }.padding(12)
-        }
-        .background(Socle.surface)
     }
 }
 
@@ -164,7 +148,7 @@ struct ClipList: View {
                     }
                     .font(.system(size: 12)).listRowInsets(EdgeInsets(top: 3, leading: 4, bottom: 3, trailing: 7))
                     .listRowSeparator(.hidden).listRowBackground(model.selection.contains(c.path) ? Socle.control : Color.clear)
-                    .contentShape(Rectangle()).onTapGesture { model.click(c) }.clipMenu(c, model)
+                    .contentShape(Rectangle()).onTapGesture { model.click(c) }.simultaneousGesture(TapGesture(count: 2).onEnded { model.openViewer(c) }).clipMenu(c, model)
                 }
                 .listStyle(.plain).scrollContentBackground(.hidden)
             }

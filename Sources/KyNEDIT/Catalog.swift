@@ -245,10 +245,10 @@ actor Catalog {
     }
 
     /// Fichiers sous un dossier (récursif), filtrés par recherche plein texte (préfixes) si `query` n'est pas vide.
-    func list(root: String, query: String, ratingMin: Int = 0, color: Int = 0, minHeight: Int = 0, fps: Double = 0, limit: Int = 50_000) -> [Clip] {
+    func list(root: String, query: String, ratingMin: Int = 0, color: Int = 0, minHeight: Int = 0, fps: Double = 0, recursive: Bool = true, limit: Int = 50_000) -> [Clip] {
         enum Bind { case text(String), int(Int) }
-        var conds = ["(f.folder=? OR f.folder LIKE ? ESCAPE '\\')"]
-        var binds: [Bind] = [.text(root), .text(Catalog.likePattern(root))]
+        var conds = [recursive ? "(f.folder=? OR f.folder LIKE ? ESCAPE '\\')" : "f.folder=?"]
+        var binds: [Bind] = recursive ? [.text(root), .text(Catalog.likePattern(root))] : [.text(root)]
         let q = query.trimmingCharacters(in: .whitespaces)
         let terms = q.split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map { "\"\($0)\"*" }
         if !terms.isEmpty {

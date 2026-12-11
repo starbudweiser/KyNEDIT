@@ -2,7 +2,7 @@
 # Compile KyNEDIT, assemble l'.app, la signe (sign_app.sh) et l'installe dans Applications Personnelles.
 set -euo pipefail
 cd "$(dirname "$0")"
-NAME=kYNEDIT; TARGET=KyNEDIT; BUNDLE_ID=com.starbudweiser.kynedit; VERSION="${1:-0.1.0}"
+NAME=kYNEDIT; TARGET=KyNEDIT; BUNDLE_ID="${BUNDLE_ID:-com.starbudweiser.kynedit}"; VERSION="${1:-0.1.0}"  # essais : BUNDLE_ID=….dev DEST=<dossier> ./build.sh 99.0.0
 DEST="${DEST:-$HOME/Applications/Applications Personnelles}"
 swift build -c release --arch arm64
 BIN="$(swift build -c release --arch arm64 --show-bin-path)/$TARGET"
