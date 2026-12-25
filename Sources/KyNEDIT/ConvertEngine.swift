@@ -165,7 +165,8 @@ final class ConvertTranscoder: @unchecked Sendable {
             : [AVFormatIDKey: kAudioFormatMPEG4AAC, AVSampleRateKey: 48000, AVEncoderBitRateKey: 192_000]
     }
 
-    private func channelCount(_ native: Int) -> Int { switch s.channels { case .keep: max(1, min(native, 8)); case .stereo: 2; case .mono: 1 } }
+    /// AAC (H.264, H.265) : stéréo au plus ; le PCM (ProRes) garde jusqu'à 8 canaux.
+    private func channelCount(_ native: Int) -> Int { switch s.channels { case .keep: max(1, min(native, s.codec.isProRes ? 8 : 2)); case .stereo: 2; case .mono: 1 } }
 
     private func runAV(src: Source, ow: Int, oh: Int, scale: Double, outFps: Double, span: Double, part: URL, progress: @escaping @Sendable (Double) -> Void) throws {
         let direct = s.passthroughVideo && src.raw == nil
@@ -209,6 +210,7 @@ final class ConvertTranscoder: @unchecked Sendable {
                     var ro: [String: Any] = [AVFormatIDKey: kAudioFormatLinearPCM, AVLinearPCMBitDepthKey: 16, AVLinearPCMIsFloatKey: false, AVLinearPCMIsBigEndianKey: false, AVLinearPCMIsNonInterleaved: false, AVSampleRateKey: 48000]
                     ro[AVNumberOfChannelsKey] = channelCount(native)
                     var wo = audioOutputSettings(); wo[AVNumberOfChannelsKey] = channelCount(native)
+                    if let layout = AudioLayout.discrete(channelCount(native)) { ro[AVChannelLayoutKey] = layout; wo[AVChannelLayoutKey] = layout }
                     let ao = AVAssetReaderTrackOutput(track: t, outputSettings: ro)
                     let ai = AVAssetWriterInput(mediaType: .audio, outputSettings: wo)
                     ai.expectsMediaDataInRealTime = false
@@ -220,12 +222,14 @@ final class ConvertTranscoder: @unchecked Sendable {
         // Audio RAW : PCM du SDK (BRAWAudioJob), écrit tel quel (canaux et fréquence d'origine).
         var rawAudio: BRAWAudioJob?
         if let raw = src.raw, s.audio != .none, let a = raw.audio {
-            var wo = audioOutputSettings(); wo[AVNumberOfChannelsKey] = a.channels; wo[AVSampleRateKey] = a.rate
+            let kept = s.codec.isProRes ? a.channels : min(a.channels, 2)
+            var wo = audioOutputSettings(); wo[AVNumberOfChannelsKey] = kept; wo[AVSampleRateKey] = a.rate
+            if let layout = AudioLayout.discrete(kept) { wo[AVChannelLayoutKey] = layout }
             let ai = AVAssetWriterInput(mediaType: .audio, outputSettings: wo)
             ai.expectsMediaDataInRealTime = false
             if writer.canAdd(ai) {
                 writer.add(ai)
-                rawAudio = BRAWAudioJob(clip: raw, input: ai, from: Int(src.start * Double(a.rate)), to: Int(src.end * Double(a.rate)))
+                rawAudio = BRAWAudioJob(clip: raw, input: ai, from: Int(src.start * Double(a.rate)), to: Int(src.end * Double(a.rate)), keep: kept)
             }
         }
         guard writer.startWriting() else { throw writer.error ?? ExportError(message: L("err.write")) }
@@ -304,6 +308,16 @@ final class ConvertTranscoder: @unchecked Sendable {
             sem.signal()
         }
         sem.wait(); return n
+    }
+}
+
+/// Au-delà de 2 canaux, AVFoundation exige une disposition : sans elle l'appli s'arrête net. Canaux « discrets », dans l'ordre.
+enum AudioLayout {
+    static func discrete(_ channels: Int) -> Data? {
+        guard channels > 2 else { return nil }
+        var layout = AudioChannelLayout()
+        layout.mChannelLayoutTag = kAudioChannelLayoutTag_DiscreteInOrder | UInt32(channels)
+        return Data(bytes: &layout, count: MemoryLayout<AudioChannelLayout>.size)
     }
 }
 
@@ -545,7 +559,8 @@ extension ConvertTranscoder {
             }
         }
         let aIn = direct ? 0 : 1
-        let hasAudio = s.audio != .none && (src.raw == nil || rawAudioFile != nil)
+        // Un clip muet ne demande aucune piste son à ffmpeg (« -map a:0 » échouerait).
+        let hasAudio = s.audio != .none && (src.raw != nil ? rawAudioFile != nil : src.asset.map { !((try? syncLoad($0, .audio)) ?? []).isEmpty } ?? false)
         // vidéo
         var v: [String] = ["-map", "0:v:0"]
         if direct {

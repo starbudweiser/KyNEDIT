@@ -74,7 +74,7 @@ struct ContentView: View {
                 w.setFrame(NSRect(x: v.midX - size.width / 2, y: v.midY - size.height / 2, width: size.width, height: size.height), display: true)
             }
         }
-        .onAppear { Updater.shared.isBusy = { [exports = model.exports] in exports.pendingCount > 0 }; Updater.shared.tick() }
+        .onAppear { Updater.shared.isBusy = { [exports = model.exports, offload = model.offload] in exports.pendingCount > 0 || offload.running }; Updater.shared.tick() }
         .onReceive(updateTimer) { _ in Updater.shared.tick() }
         .onAppear { // ouverture automatique d'un dossier pour les essais (KYNEDIT_OPEN=/chemin)
             if let p = ProcessInfo.processInfo.environment["KYNEDIT_OPEN"] { model.open(URL(fileURLWithPath: p)) }

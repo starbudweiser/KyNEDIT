@@ -21,6 +21,8 @@ final class OffloadModel {
     var results: [Result] = []
     var finished = false
     var lastDests: [URL] = []
+    var notice: String?          // copie refusée, vide ou arrêtée : remplace le bilan
+    var checked = true           // la dernière copie a-t-elle été relue ?
     private var cancelled = false
 
     func chooseSource() { if let u = pick() { source = u; destinations.removeAll { $0 == u } } }
@@ -36,6 +38,12 @@ final class OffloadModel {
         running = true; finished = false; cancelled = false; results = []; done = 0; bytesDone = 0; current = ""
         let dests = destinations.map { $0.appendingPathComponent(source.lastPathComponent, isDirectory: true) }
         lastDests = dests
+        notice = nil; checked = verify; total = 0; bytesTotal = 0
+        // Une destination qui contient la source (ou l'inverse) ferait « déjà copié » sans aucune copie, ou écraserait l'original.
+        let origin = source.resolvingSymlinksInPath().path.lowercased() + "/"
+        if dests.contains(where: { let t = $0.resolvingSymlinksInPath().path.lowercased() + "/"; return t.hasPrefix(origin) || origin.hasPrefix(t) }) {
+            running = false; finished = true; notice = L("off.nested"); return
+        }
         let verify = verify, incremental = incremental, mhl = writeMHL
         Task.detached(priority: .userInitiated) { [self] in
             let files = Self.list(source)
@@ -50,7 +58,10 @@ final class OffloadModel {
                 await MainActor.run { done += 1; results.append(Result(file: f.rel, ok: r.ok, note: r.note)) }
             }
             if mhl { for (i, d) in dests.enumerated() where !entries[i].isEmpty { Self.writeMHL(entries[i], at: d, start: start) } }
-            await MainActor.run { running = false; finished = true; current = "" }
+            await MainActor.run {
+                running = false; finished = true; current = ""
+                if files.isEmpty { notice = L("off.empty") } else if cancelled { notice = L("off.cancelled", done, total) }
+            }
         }
     }
 
@@ -91,9 +102,13 @@ final class OffloadModel {
         }
         var md5 = Insecure.MD5()
         let chunk = 8 << 20
-        var failed = false
+        var failed = false, readFailed = false
+        var read: Int64 = 0
         while true {
-            guard let data = try? input.read(upToCount: chunk), !data.isEmpty else { break }
+            let next: Data?
+            do { next = try input.read(upToCount: chunk) } catch { readFailed = true; break }
+            guard let data = next, !data.isEmpty else { break }
+            read += Int64(data.count)
             md5.update(data: data)
             let g = DispatchGroup()
             nonisolated(unsafe) var werr = false
@@ -102,26 +117,33 @@ final class OffloadModel {
             if werr { failed = true; break }
             progress(Int64(data.count))
         }
+        if read != f.size { readFailed = true }   // lecture interrompue (carte retirée, secteur illisible)
+        if readFailed { failed = true }
         let hash = md5.finalize().map { String(format: "%02x", $0) }.joined()
         var problems: [String] = []
-        for o in outs {
-            try? o.2.close()
-            if failed { try? fm.removeItem(atPath: o.1.path + ".part"); problems.append(L("off.r.write")); continue }
-            try? fm.removeItem(at: o.1)
-            do { try fm.moveItem(atPath: o.1.path + ".part", toPath: o.1.path) } catch { problems.append(L("off.r.rename")); continue }
-            try? fm.setAttributes([.modificationDate: f.mtime], ofItemAtPath: o.1.path)
-        }
-        if verify && !failed {   // relecture de chaque copie en parallèle
+        for o in outs { try? o.2.close() }
+        var bad: Set<Int> = []
+        if verify && !failed {   // relecture de chaque copie en parallèle, avant qu'elle prenne son nom définitif
             let g = DispatchGroup(); let lock = NSLock()
             for o in outs {
                 g.enter()
                 DispatchQueue.global(qos: .userInitiated).async {
-                    let ok = Self.md5(of: o.1) == hash
-                    lock.lock(); if !ok { problems.append(L("off.r.mismatch")) }; lock.unlock()
+                    let ok = Self.md5(of: URL(fileURLWithPath: o.1.path + ".part")) == hash
+                    lock.lock(); if !ok { bad.insert(o.0); problems.append(L("off.r.mismatch")) }; lock.unlock()
                     g.leave()
                 }
             }
             g.wait()
+        }
+        for o in outs {
+            if failed || bad.contains(o.0) {   // copie incomplète ou différente : rien n'est remplacé à destination
+                try? fm.removeItem(atPath: o.1.path + ".part")
+                if failed { problems.append(L(readFailed ? "off.r.readFail" : "off.r.write")) }
+                continue
+            }
+            try? fm.removeItem(at: o.1)
+            do { try fm.moveItem(atPath: o.1.path + ".part", toPath: o.1.path) } catch { problems.append(L("off.r.rename")); continue }
+            try? fm.setAttributes([.modificationDate: f.mtime], ofItemAtPath: o.1.path)
         }
         if problems.isEmpty { for o in outs { entries[o.0] = (f.rel, f.size, f.mtime, hash) } }
         return (problems.isEmpty, problems.isEmpty ? (verify ? L("off.r.verified") : L("off.r.copied")) : problems.joined(separator: ", "), entries)
@@ -183,9 +205,11 @@ struct OffloadView: View {
                     if m.running { button(L("off.cancel")) { m.cancel() } } else { button(L("off.run"), main: true) { m.run() } }
                 }.frame(minHeight: 32)
                 if !m.current.isEmpty { Text(m.current).font(.system(size: 11)).foregroundColor(Socle.subtle).lineLimit(1).truncationMode(.middle) }
-                if m.finished {
+                if m.finished, let n = m.notice {
+                    Text(n).font(.system(size: 12, weight: .semibold)).foregroundColor(Color(hex: 0xF87171))
+                } else if m.finished {
                     let bad = m.results.filter { !$0.ok }
-                    Text(bad.isEmpty ? L("off.done") : L("off.errors", bad.count)).font(.system(size: 12, weight: .semibold)).foregroundColor(bad.isEmpty ? Color(hex: 0x4ADE80) : Color(hex: 0xF87171))
+                    Text(bad.isEmpty ? L(m.checked ? "off.done" : "off.done.unchecked") : L("off.errors", bad.count)).font(.system(size: 12, weight: .semibold)).foregroundColor(bad.isEmpty ? Color(hex: 0x4ADE80) : Color(hex: 0xF87171))
                     if bad.isEmpty { SLink(title: L("atelier.reveal")) { NSWorkspace.shared.activateFileViewerSelecting(m.lastDests) } }
                     ForEach(bad) { r in Text("\(r.file) : \(r.note)").font(.system(size: 11)).foregroundColor(Color(hex: 0xF87171)).lineLimit(2) }
                 }

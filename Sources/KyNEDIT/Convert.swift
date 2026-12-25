@@ -25,10 +25,10 @@ enum VCodec: String, Codable, CaseIterable, Sendable {
         case .proRes422Proxy: "ProRes 422 Proxy"; case .proRes422LT: "ProRes 422 LT"; case .proRes422: "ProRes 422"; case .proRes422HQ: "ProRes 422 HQ"
         case .proRes4444: "ProRes 4444"; case .proRes4444XQ: "ProRes 4444 XQ"
         case .dnxhrLB: "DNxHR LB"; case .dnxhrSQ: "DNxHR SQ"; case .dnxhrHQ: "DNxHR HQ"; case .dnxhrHQX: "DNxHR HQX"; case .dnxhr444: "DNxHR 444"
-        case .dnxhdHQ: "DNxHD (1080p, 8 bits)"; case .dnxhdHQX: "DNxHD (1080p, 10 bits)"; case .h264: "H.264"; case .hevc: "H.265 (HEVC)"; case .rewrap: L("codec.rewrap")
+        case .dnxhdHQ: "DNxHD (1080p, 8 \(L("w.bits")))"; case .dnxhdHQX: "DNxHD (1080p, 10 \(L("w.bits")))"; case .h264: "H.264"; case .hevc: "H.265 (HEVC)"; case .rewrap: L("codec.rewrap")
         }
     }
-    var tag: String { label.replacingOccurrences(of: " ", with: "").replacingOccurrences(of: ".", with: "").replacingOccurrences(of: "(", with: "").replacingOccurrences(of: ")", with: "").replacingOccurrences(of: ",", with: "") }
+    var tag: String { self == .dnxhdHQ ? "DNxHD1080p8bits" : self == .dnxhdHQX ? "DNxHD1080p10bits" : label.replacingOccurrences(of: " ", with: "").replacingOccurrences(of: ".", with: "").replacingOccurrences(of: "(", with: "").replacingOccurrences(of: ")", with: "").replacingOccurrences(of: ",", with: "") }
     var allowedWraps: [Wrap] { self == .rewrap ? [.mov, .mp4, .mxf] : isProRes ? [.mov] : isDNx ? [.mov, .mxf, .mxfAtom] : [.mp4, .mov] }
     var ffProfile: String {
         switch self { case .dnxhrLB: "dnxhr_lb"; case .dnxhrSQ: "dnxhr_sq"; case .dnxhrHQ: "dnxhr_hq"; case .dnxhrHQX: "dnxhr_hqx"; case .dnxhr444: "dnxhr_444"; default: "" }

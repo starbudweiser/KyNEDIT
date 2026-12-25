@@ -156,7 +156,7 @@ final class AtelierModel {
     func extractAudio() {
         guard let it = currentItem() ?? current.map({ TrimItem(clip: $0, tin: 0, tout: player.duration, fps: player.fps) }), let app, let ff = FFmpegTool.ffmpeg, !it.clip.isRaw else { return }
         let dir = URL(fileURLWithPath: app.exports.outputDir, isDirectory: true)
-        let out = dir.appendingPathComponent((it.clip.name as NSString).deletingPathExtension + "_audio.mov")
+        let out = dir.appendingPathComponent((it.clip.name as NSString).deletingPathExtension + "_audio.mov").unused
         Task.detached {
             try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
             let p = Process(); p.executableURL = ff

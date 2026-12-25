@@ -90,7 +90,7 @@ final class AppModel {
                     if (NSApp.keyWindow ?? NSApp.mainWindow ?? NSApp.windows.first)?.firstResponder is NSText { return false }
                     return self.atelier.handleKey(chars: chars, keyCode: code, flags: flags)
                 }
-                guard let self, self.selected != nil, !flags.contains(.command) else { return false }
+                guard let self, self.tab == .explorer, self.selected != nil, !flags.contains(.command) else { return false }
                 if self.viewer {
                     switch code {
                     case 53: self.closeViewer(); return true
@@ -326,7 +326,7 @@ final class AppModel {
                                   String(m.rating), m.color > 0 ? L("label.\(m.color)") : "", m.tags.joined(separator: ", "), m.note, marks, subs]))
             }
             try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
-            let url = URL(fileURLWithPath: dir).appendingPathComponent("\(name)_shotlist.csv")
+            let url = URL(fileURLWithPath: dir).appendingPathComponent("\(name)_shotlist.csv").unused
             try? ("\u{FEFF}" + lines.joined(separator: "\n") + "\n").write(to: url, atomically: true, encoding: .utf8)
             NSWorkspace.shared.activateFileViewerSelecting([url])
         }
@@ -346,7 +346,7 @@ final class AppModel {
             for (i, m) in marks.enumerated() {
                 guard let img = try? await gen.image(at: CMTime(seconds: m.time, preferredTimescale: 600)).image, let d = ThumbService.jpeg(img) else { continue }
                 let label = m.label.isEmpty ? "" : "_" + m.label.replacingOccurrences(of: "/", with: "-")
-                try? d.write(to: dir.appendingPathComponent(String(format: "%@_%02d%@.jpg", base, i + 1, label)))
+                try? d.write(to: dir.appendingPathComponent(String(format: "%@_%02d%@.jpg", base, i + 1, label)).unused)
             }
             await MainActor.run { NSWorkspace.shared.activateFileViewerSelecting([dir]) }
         }
@@ -371,8 +371,10 @@ final class AppModel {
 
     nonisolated static func renamed(_ c: Clip, _ tpl: String, _ n: Int) async -> String {
         let meta = await SourceMeta.load(c)
-        var st = ConvertSettings(); st.template = tpl.replacingOccurrences(of: "{n}", with: String(format: "%03d", n))
-        let stem = Naming.name(template: st.template, clipName: (c.name as NSString).deletingPathExtension, meta: meta, settings: st).replacingOccurrences(of: st.codec.tag, with: "")
+        // {codec} n'a pas de sens pour un renommage : retiré du modèle, sans toucher aux noms qui contiennent déjà un nom de codec.
+        var st = ConvertSettings(); st.template = tpl.replacingOccurrences(of: "{n}", with: String(format: "%03d", n)).replacingOccurrences(of: "{codec}", with: "")
+        let stem = st.template.isEmpty ? "" : Naming.name(template: st.template, clipName: (c.name as NSString).deletingPathExtension, meta: meta, settings: st)
+        guard !stem.isEmpty, !stem.hasPrefix(".") else { return c.name }   // modèle vide pour ce fichier : nom inchangé (jamais de fichier caché)
         return c.ext.isEmpty ? stem : stem + "." + (c.name as NSString).pathExtension
     }
 

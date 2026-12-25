@@ -31,6 +31,18 @@ struct ExportJob: Identifiable, Codable, Equatable, Sendable {
     var proResClass: Bool { convert?.isProResClass ?? preset.isProRes }
 }
 
+extension URL {
+    /// Ce chemin s'il est libre, sinon le même nom avec un numéro : un fichier existant n'est jamais écrasé.
+    var unused: URL {
+        var url = self, n = 2
+        let stem = deletingPathExtension().lastPathComponent
+        while FileManager.default.fileExists(atPath: url.path) {
+            url = deletingLastPathComponent().appendingPathComponent("\(stem)_\(n)").appendingPathExtension(pathExtension); n += 1
+        }
+        return url
+    }
+}
+
 /// File d'export : lance les tâches selon le planificateur (une classe de moteur ProRes, une classe vidéo), mémorise la file sur disque.
 @MainActor @Observable
 final class ExportQueue {
@@ -142,6 +154,8 @@ final class ExportQueue {
             do {
                 let secs = try await runner { p in Task { @MainActor in self.setProgress(id, p) } }
                 if job.replaceOriginal == true {   // le résultat prend la place de l'original (remplacement atomique)
+                    let written = await FFmpegTool.probe(out.path)?.duration ?? 0
+                    if written < secs - 0.5 { try? FileManager.default.removeItem(at: out); throw ExportError(message: L("err.duration", written, secs)) }
                     do { _ = try FileManager.default.replaceItemAt(URL(fileURLWithPath: job.path), withItemAt: out) }
                     catch { try? FileManager.default.removeItem(at: out); throw ExportError(message: error.localizedDescription) }
                 }
@@ -191,7 +205,7 @@ final class ExportQueue {
         let dir = URL(fileURLWithPath: done[0].outputPath!).deletingLastPathComponent()
         let rows = done.map { j in (name: ((j.outputPath! as NSString).lastPathComponent as NSString).deletingPathExtension, reel: j.meta?.reel ?? "", source: (j.path as NSString).lastPathComponent, meta: j.meta ?? SourceMeta(), duration: j.seconds ?? 0) }
         let name = (done[0].path as NSString).deletingLastPathComponent.split(separator: "/").last.map(String.init) ?? "kYNEDIT"
-        try? ALE.write(to: dir.appendingPathComponent("\(name).ale"), rows: rows)
+        try? ALE.write(to: dir.appendingPathComponent("\(name).ale").unused, rows: rows)
     }
 
     /// Passages élagués (atelier) : copie des flux sans réencodage, une tâche par passage.

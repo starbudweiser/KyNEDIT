@@ -133,10 +133,12 @@ final class Transcoder: @unchecked Sendable {
         guard writer.canAdd(vIn) else { throw ExportError(message: L("err.encoderSettings")) }
         writer.add(vIn)
         var aIn: AVAssetWriterInput?
+        let kept = preset.isProRes ? (clip.audio?.channels ?? 0) : min(clip.audio?.channels ?? 0, 2)
         if let a = clip.audio {
-            let fmt: [String: Any] = preset.isProRes
-                ? [AVFormatIDKey: kAudioFormatLinearPCM, AVLinearPCMBitDepthKey: 16, AVLinearPCMIsFloatKey: false, AVLinearPCMIsBigEndianKey: false, AVLinearPCMIsNonInterleaved: false, AVSampleRateKey: a.rate, AVNumberOfChannelsKey: a.channels]
-                : [AVFormatIDKey: kAudioFormatMPEG4AAC, AVSampleRateKey: a.rate, AVNumberOfChannelsKey: a.channels, AVEncoderBitRateKey: 256_000]
+            var fmt: [String: Any] = preset.isProRes
+                ? [AVFormatIDKey: kAudioFormatLinearPCM, AVLinearPCMBitDepthKey: 16, AVLinearPCMIsFloatKey: false, AVLinearPCMIsBigEndianKey: false, AVLinearPCMIsNonInterleaved: false, AVSampleRateKey: a.rate, AVNumberOfChannelsKey: kept]
+                : [AVFormatIDKey: kAudioFormatMPEG4AAC, AVSampleRateKey: a.rate, AVNumberOfChannelsKey: kept, AVEncoderBitRateKey: 256_000]
+            if let layout = AudioLayout.discrete(kept) { fmt[AVChannelLayoutKey] = layout }
             let input = AVAssetWriterInput(mediaType: .audio, outputSettings: fmt)
             input.expectsMediaDataInRealTime = false
             if writer.canAdd(input) { writer.add(input); aIn = input }
@@ -147,7 +149,7 @@ final class Transcoder: @unchecked Sendable {
         let videoJob = BRAWVideoJob(clip: clip, input: vIn, adaptor: adaptor, first: first, last: last, fps: fps, transcoder: self)
         var audioJob: BRAWAudioJob?
         if let aIn, let a = clip.audio {
-            audioJob = BRAWAudioJob(clip: clip, input: aIn, from: Int(Double(first) / fps * Double(a.rate)), to: Int(Double(last) / fps * Double(a.rate)))
+            audioJob = BRAWAudioJob(clip: clip, input: aIn, from: Int(Double(first) / fps * Double(a.rate)), to: Int(Double(last) / fps * Double(a.rate)), keep: kept)
         }
         let aj = audioJob
         await withTaskGroup(of: Void.self) { group in
@@ -291,10 +293,10 @@ final class BRAWVideoJob: @unchecked Sendable {
 
 /// Boucle audio BRAW : PCM du SDK converti en 16 bits, par blocs de 4096 échantillons.
 final class BRAWAudioJob: @unchecked Sendable {
-    private let clip: RawDecoder, input: AVAssetWriterInput, from: Int, to: Int
+    private let clip: RawDecoder, input: AVAssetWriterInput, from: Int, to: Int, keep: Int
 
-    init(clip: RawDecoder, input: AVAssetWriterInput, from: Int, to: Int) {
-        self.clip = clip; self.input = input; self.from = from; self.to = min(to, clip.audio?.samples ?? 0)
+    init(clip: RawDecoder, input: AVAssetWriterInput, from: Int, to: Int, keep: Int) {
+        self.clip = clip; self.input = input; self.from = from; self.to = min(to, clip.audio?.samples ?? 0); self.keep = keep
     }
 
     private func sampleBuffer(_ pcm: [Int16], channels: Int, rate: Int, start: Int) -> CMSampleBuffer? {
@@ -332,7 +334,8 @@ final class BRAWAudioJob: @unchecked Sendable {
                             let o = i * bps; pcm[i] = Int16(bitPattern: UInt16(p[o + bps - 2]) | UInt16(p[o + bps - 1]) << 8)
                         }
                     }
-                    guard let sb = self.sampleBuffer(pcm, channels: a.channels, rate: a.rate, start: pos), self.input.append(sb) else { stop(); return }
+                    let out = self.keep < a.channels ? pcm.indices.filter { $0 % a.channels < self.keep }.map { pcm[$0] } : pcm   // premiers canaux seulement
+                    guard let sb = self.sampleBuffer(out, channels: min(self.keep, a.channels), rate: a.rate, start: pos), self.input.append(sb) else { stop(); return }
                     pos += count / a.channels
                 }
             }

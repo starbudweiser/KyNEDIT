@@ -76,7 +76,7 @@ actor Catalog {
 
 
     private static func likePattern(_ root: String) -> String {
-        root.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "%", with: "\\%").replacingOccurrences(of: "_", with: "\\_") + "/%"
+        root.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "%", with: "\\%").replacingOccurrences(of: "_", with: "\\_") + (root.hasSuffix("/") ? "%" : "/%")
     }
 
     /// Dossiers connus sous `root` : date, nombre de médias et enfants, pour ignorer ceux qui n'ont pas changé.
